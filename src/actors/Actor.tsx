@@ -574,7 +574,7 @@ export async function generateBaseActorImage(
             // Use stage.makeImage to create a neutral expression based on the description
             imageUrl = await stage.makeImage({
                 prompt: (`${((stage.getSave().characterArtStyle || 'original') === 'original') ? 'Illustrate this character in a hyperrealistic anime visual novel style' : ART_PROMPT[stage.getSave().characterArtStyle || 'original']}: ` +
-                    `${actor.getDescription(targetOutfitId)}. Create a thigh-up "cowboy shot" portrait of this character with a neutral expression and pose, placed on a light gray background. Crop the bottom of the image at thigh height (feet must stay out of frame), but maintain a margin of negative space over their head/hair.`)
+                    `${actor.getDescription(targetOutfitId)}. Create a thigh-up portrait of this character with a neutral expression and pose, placed on a light gray background. Crop the bottom of the image at thigh height (feet must stay out of frame) and maintain a margin of negative space over their head/hair.`)
                     .replace('{{ARTIST}}', stage.getSave().characterArtist || 'some professional'),
                 aspect_ratio: AspectRatio.PHOTO_VERTICAL
             }, '');
@@ -585,8 +585,8 @@ export async function generateBaseActorImage(
         imageUrl = await stage.makeImageFromImage({
             image: baseSourceImage,
             prompt: (fromAvatar ? `${ART_PROMPT[stage.getSave().characterArtStyle || 'original']}.` : '').replace('{{ARTIST}}', stage.getSave().characterArtist || 'some professional') + 
-                `Create a thigh-up "cowboy shot" portrait of the character matching this description: ${actor.getDescription(targetOutfitId)}\nGive them a neutral expression and standing pose and place them on a light gray background. ` +
-                `Crop the bottom of the image at thigh height (feet must stay out of frame), but maintain a margin of negative space over their head/hair.`,
+                `Create a thigh-up portrait of this character. (Description: ${actor.getDescription(targetOutfitId)}).\nGive them a neutral expression and standing pose and place them on a light gray background. ` +
+                `Crop the bottom of the image at thigh height (feet must stay out of frame) and maintain a margin of negative space over their head/hair.`,
             remove_background: true,
             transfer_type: 'edit'
         }, '');
