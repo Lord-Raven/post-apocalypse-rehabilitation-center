@@ -278,7 +278,7 @@ export const MenuScreen: FC<MenuScreenProps> = ({ stage, setScreenType }) => {
                     }}
                 >
                     {stage().isAuthenticated 
-                        ? 'v2026.10.20 - Updated visualizer: haptics for mobile, additional character voices.'
+                        ? `v2026.12.23 - Minor change to better leverage changes to Chub's image model.`
                         : (
                             <>
                                 This is an unofficial bot; for the latest version for PARC, visit:{' '}

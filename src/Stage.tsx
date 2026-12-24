@@ -1000,14 +1000,15 @@ export class Stage extends StageBase<InitStateType, ChatStateType, MessageStateT
     async makeImageFromImage(imageToImageRequest: any, defaultUrl: string): Promise<string> {
 
         const imageUrl = (await this.generator.imageToImage(imageToImageRequest))?.url ?? defaultUrl;
-        if (imageToImageRequest.remove_background && imageUrl != defaultUrl) {
+        // No longer needed.
+        /*if (imageToImageRequest.remove_background && imageUrl != defaultUrl) {
             try {
                 return this.removeBackground(imageUrl);
             } catch (exception: any) {
                 console.error(`Error removing background from image, error`, exception);
                 return imageUrl;
             }
-        }
+        }*/
         return imageUrl;
     }
 

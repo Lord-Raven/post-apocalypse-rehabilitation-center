@@ -354,7 +354,6 @@ export const MODULE_TEMPLATES: Record<ModuleType, ModuleIntrinsic> = {
         cost: {Harmony: 2, Systems: 2},
         action: (module: Module, stage: Stage, setScreenType: (type: ScreenType) => void) => {
             // Open the cryo management screen
-            console.log("Opening cryo screen from cryo bank.");
             setScreenType(ScreenType.CRYO);
         },
         available: (stage: Stage) => {
@@ -374,7 +373,6 @@ export const MODULE_TEMPLATES: Record<ModuleType, ModuleIntrinsic> = {
         cost: {Systems: 2, Wealth: 2},
         action: (module: Module, stage: Stage, setScreenType: (type: ScreenType) => void) => {
             // Open the attenuation screen
-            console.log("Opening aperture screen from aperture module.");
             setScreenType(ScreenType.APERTURE);
         },
         available: (stage: Stage) => {
