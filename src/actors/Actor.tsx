@@ -336,18 +336,19 @@ export async function loadReserveActor(data: any, stage: Stage, includeHistory: 
     data.name = data.name.replace(/{/g, '(').replace(/}/g, ')');
     data.personality = data.personality.replace(/{/g, '(').replace(/}/g, ')');
 
-    // Apply banned word substitutions:
-    for (const [bannedWord, substitute] of Object.entries(bannedWordSubstitutes)) {
+    // Apply banned word substitutions (no longer needed for descriptions/names):
+    /*for (const [bannedWord, substitute] of Object.entries(bannedWordSubstitutes)) {
         // Need to do a case-insensitive replacement for each occurrence:
         const regex = new RegExp(bannedWord, 'gi');
         data.name = data.name.replace(regex, substitute);
         data.personality = data.personality.replace(regex, substitute);
-    }
+    }*/
 
-    if (Object.keys(bannedWordSubstitutes).some(word => data.personality.toLowerCase().includes(word) || data.name.toLowerCase().includes(word))) {
+   /* if (Object.keys(bannedWordSubstitutes).some(word => data.personality.toLowerCase().includes(word) || data.name.toLowerCase().includes(word))) {
         console.log(`Immediately discarding actor due to banned words: ${data.name}`);
         return null;
-    } else if (/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(`${data.name}${data.personality}`)) {
+    } else*/
+    if (/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(`${data.name}${data.personality}`)) {
         console.log(`Immediately discarding actor due to non-english characters: ${data.name}`);
         return null;
     }
@@ -501,6 +502,13 @@ export async function loadReserveActor(data: any, stage: Stage, includeHistory: 
     );
     console.log(`Loaded new actor: ${newActor.name} (ID: ${newActor.id})`);
     console.log(newActor);
+
+    for (const [bannedWord, substitute] of Object.entries(bannedWordSubstitutes)) {
+        // Need to do a case-insensitive replacement for each occurrence:
+        const regex = new RegExp(bannedWord, 'gi');
+        newActor.setDescription(newActor.getDescription().replace(regex, substitute));
+    }
+
     const similarNameMatch = findBestNameMatch(newActor.name, [{name: 'Their Simplified Name'}, {name: stage.getSave().player.name},...Object.values(stage.getSave().actors), ...stage.getSave().reserveActors || [], ...stage.getSave().echoes.map(e => ({name: e?.name || ''})).filter(e => e.name) || []]);
     // If name, description, or profile are missing, or banned words are present or the attributes are all defaults (unlikely to have been set at all) or description is non-english, discard this actor by returning null
     // Rewrite discard reasons to log which reason applied:
