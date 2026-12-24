@@ -585,7 +585,7 @@ export async function generateBaseActorImage(
         imageUrl = await stage.makeImageFromImage({
             image: baseSourceImage,
             prompt: (fromAvatar ? `${ART_PROMPT[stage.getSave().characterArtStyle || 'original']}.` : '').replace('{{ARTIST}}', stage.getSave().characterArtist || 'some professional') + 
-                `Create a thigh-up "cowboy shot" portrait of this character to match this updated description: ${actor.getDescription(targetOutfitId)}\nGive them a neutral expression and standing pose and place them on a light gray background. ` +
+                `Create a thigh-up "cowboy shot" portrait of the character matching this description: ${actor.getDescription(targetOutfitId)}\nGive them a neutral expression and standing pose and place them on a light gray background. ` +
                 `Crop the bottom of the image at thigh height (feet must stay out of frame), but maintain a margin of negative space over their head/hair.`,
             remove_background: true,
             transfer_type: 'edit'
