@@ -1304,7 +1304,7 @@ async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], s
             const response = await stage.makeText({
                 prompt: revisionPrompt,
                 min_tokens: 1,
-                max_tokens: 800,
+                max_tokens: 2000,
                 include_history: true,
                 stop: ['</Entries>']
             });
