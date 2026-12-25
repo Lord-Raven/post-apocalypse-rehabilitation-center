@@ -60,10 +60,33 @@ export interface SkitData {
 
 }
 
-function splitScriptEntriesByLineBreaks(scriptEntries: ScriptEntry[]): ScriptEntry[] {
-    const splitEntries: ScriptEntry[] = [];
+// Tags parsed from a script entry, by name, before being resolved against game state.
+interface RawTagSet {
+    expressions: { actor: string; mood: string }[];
+    appearances: { actor: string; outfit: string }[];
+    movements: { actor: string; destination: string }[];
+    outcomes: Outcome[];
+}
 
-    for (const entry of scriptEntries) {
+interface RawEntry extends RawTagSet {
+    index?: number;
+    speaker: string;
+    speakerId?: string;
+    message: string;
+}
+
+function emptyTagSet(): RawTagSet {
+    return { expressions: [], appearances: [], movements: [], outcomes: [] };
+}
+
+function tagSetOf(source: RawTagSet): RawTagSet {
+    return { expressions: source.expressions, appearances: source.appearances, movements: source.movements, outcomes: source.outcomes };
+}
+
+function splitRawEntriesByLineBreaks(rawEntries: RawEntry[]): RawEntry[] {
+    const splitEntries: RawEntry[] = [];
+
+    for (const entry of rawEntries) {
         const messageLines = (entry.message || '')
             .split(/\r?\n/)
             .map(line => line.trim())
@@ -81,10 +104,10 @@ function splitScriptEntriesByLineBreaks(scriptEntries: ScriptEntry[]): ScriptEnt
 
         for (let i = 1; i < messageLines.length; i++) {
             splitEntries.push({
+                ...emptyTagSet(),
                 speaker: entry.speaker,
                 speakerId: entry.speakerId,
-                message: messageLines[i],
-                speechUrl: ''
+                message: messageLines[i]
             });
         }
     }
@@ -193,87 +216,169 @@ export function generateSkitTypePrompt(skit: SkitData, stage: Stage, continuing:
     }
 }
 
-function buildScriptLog(skit: SkitData, additionalEntries: ScriptEntry[] = [], stage?: Stage): string {
-    const formatSignedAmount = (amount?: number): string => {
-        const value = amount || 0;
-        return `${value >= 0 ? '+' : ''}${value}`;
-    };
+const XML_INDENT = '  ';
 
-    const resolveActorName = (actorId?: string): string => {
-        if (!actorId) return 'Unknown Character';
-        if (actorId === 'player') return stage?.getSave().player.name || 'Player';
-        return stage?.getSave().actors[actorId]?.name || actorId;
-    };
+function escapeXmlText(text: string): string {
+    return (text || '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
 
-    const resolveFactionName = (factionId?: string): string => {
-        if (!factionId) return 'PARC';
-        return stage?.getSave().factions[factionId]?.name || factionId;
-    };
+function decodeXmlEntities(text: string): string {
+    return (text || '')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&apos;/gi, '\'')
+        .replace(/&#39;/g, '\'')
+        .replace(/&amp;/gi, '&');
+}
 
-    const formatOutcomeTag = (outcome: Outcome): string | null => {
-        switch (outcome.type) {
-            case 'actorStat': {
-                if (!outcome.stat) return null;
-                return `[${resolveActorName(outcome.actorId)}: ${String(outcome.stat)} ${formatSignedAmount(outcome.amount)}]`;
-            }
-            case 'stationStat': {
-                if (!outcome.stat) return null;
-                return `[STATION: ${String(outcome.stat)} ${formatSignedAmount(outcome.amount)}]`;
-            }
-            case 'factionReputation': {
-                return `[FACTION: ${resolveFactionName(outcome.factionId)} ${formatSignedAmount(outcome.amount)}]`;
-            }
-            case 'factionChange': {
-                return `[${resolveActorName(outcome.actorId)}: JOINED ${resolveFactionName(outcome.factionId)}]`;
-            }
-            case 'roleChange': {
-                const roleName = outcome.role && outcome.role.trim().length > 0 ? outcome.role : 'None';
-                return `[${resolveActorName(outcome.actorId)}: ROLE ${roleName}]`;
-            }
-            case 'newModule': {
-                if (!outcome.module?.moduleName || !outcome.module?.roleName || !outcome.module?.description) return null;
-                return `[NEW MODULE: ${outcome.module.moduleName} | ROLE ${outcome.module.roleName} | DESCRIPTION ${outcome.module.description}]`;
-            }
-            case 'newOutfit': {
-                if (!outcome.outfit?.outfitName || !outcome.outfit?.description) return null;
-                return `[NEW APPEARANCE: ${resolveActorName(outcome.actorId || outcome.outfit.actorId)} | NAME ${outcome.outfit.outfitName} | DESCRIPTION ${outcome.outfit.description}]`;
-            }
-            case 'newActor': {
-                if (!outcome.actor?.name || !outcome.actor?.personality || !outcome.actor?.locationId) return null;
-                const locationName = stage?.getSave().layout.getModuleById(outcome.actor.locationId)?.getAttribute('name')
-                    || resolveFactionName(outcome.actor.locationId)
-                    || outcome.actor.locationId;
-                const factionName = outcome.actor.factionId ? resolveFactionName(outcome.actor.factionId) : 'No Faction';
-                return `[NEW CHARACTER: ${outcome.actor.name} | LOCATION ${locationName} | FACTION ${factionName} | DESCRIPTION ${outcome.actor.personality}]`;
-            }
-            default:
-                return null;
+/** Return the inner text of every (non-nested) <tagName>...</tagName> element within a block, case-insensitively. */
+function extractElements(block: string, tagName: string): string[] {
+    const regex = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}\\s*>`, 'gi');
+    const results: string[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(block)) !== null) {
+        results.push(match[1]);
+    }
+    return results;
+}
+
+/** Return the decoded, trimmed inner text of the first <tagName> element within a block, or '' if absent. */
+function extractElement(block: string, tagName: string): string {
+    const first = extractElements(block, tagName)[0];
+    return first === undefined ? '' : decodeXmlEntities(first).trim();
+}
+
+function xmlElement(tagName: string, ...children: string[]): string {
+    return `<${tagName}>${children.join('')}</${tagName}>`;
+}
+
+function formatSignedAmount(amount?: number): string {
+    const value = amount || 0;
+    return `${value >= 0 ? '+' : ''}${value}`;
+}
+
+function resolveActorName(actorId: string | undefined, stage?: Stage): string {
+    if (!actorId) return 'Unknown Character';
+    if (actorId === 'player') return stage?.getSave().player.name || 'Player';
+    return stage?.getSave().actors[actorId]?.name || actorId;
+}
+
+function resolveFactionName(factionId: string | undefined, stage?: Stage): string {
+    if (!factionId) return 'PARC';
+    return stage?.getSave().factions[factionId]?.name || factionId;
+}
+
+/** Resolve a module or faction ID into the name the LLM would use as a movement destination. */
+function resolveLocationName(locationId: string | undefined, stage?: Stage): string {
+    if (!locationId) return 'Unknown';
+    const module = stage?.getSave().layout.getModuleById(locationId);
+    if (module) {
+        if (module.type === 'quarters') {
+            const owner = module.ownerId ? stage?.getSave().actors[module.ownerId] : undefined;
+            return owner ? `${owner.name}'s quarters` : 'Vacant quarters';
         }
-    };
+        return module.getAttribute('name') || module.type || locationId;
+    }
+    return stage?.getSave().factions[locationId]?.name || locationId;
+}
 
-    return ((skit.script && skit.script.length > 0) || additionalEntries.length > 0) ?
-        [...skit.script, ...additionalEntries].map(e => {
-            // Find the best matching emotion key for this speaker
-            const speakerName = (stage?.getSave().actors[e.speakerId || '']?.name || (e.speakerId == 'player' ? stage?.getSave().player.name : '') || e.speaker || 'Unknown Speaker');
-            const emotionKeys = Object.keys(e.actorEmotions || {});
-            const candidates = emotionKeys.map(key => ({ name: key }));
-            const bestMatch = findBestNameMatch(speakerName, candidates);
-            const matchingKey = bestMatch?.name;
-            const emotionText = matchingKey ? ` [${matchingKey} expresses ${e.actorEmotions?.[matchingKey]}]` : '';
-            const wearsText = Object.entries(e.outfitChanges || {}).map(([actorId, outfitId]) => {
-                const actor = stage?.getSave().actors?.[actorId];
-                const outfit = actor?.outfits.find(o => o.id === outfitId);
-                return actor && outfit ? ` [${actor.name} wears ${outfit.name}]` : '';
-            }).join('');
+function formatOutcomeElement(outcome: Outcome, stage?: Stage): string | null {
+    switch (outcome.type) {
+        case 'actorStat':
+            if (!outcome.stat) return null;
+            return xmlElement('StatChange',
+                xmlElement('Actor', resolveActorName(outcome.actorId, stage)),
+                xmlElement('Stat', String(outcome.stat)),
+                xmlElement('Amount', formatSignedAmount(outcome.amount)));
+        case 'stationStat':
+            if (!outcome.stat) return null;
+            return xmlElement('StationStatChange',
+                xmlElement('Stat', String(outcome.stat)),
+                xmlElement('Amount', formatSignedAmount(outcome.amount)));
+        case 'factionReputation':
+            return xmlElement('FactionReputation',
+                xmlElement('Faction', resolveFactionName(outcome.factionId, stage)),
+                xmlElement('Amount', formatSignedAmount(outcome.amount)));
+        case 'factionChange':
+            return xmlElement('FactionChange',
+                xmlElement('Actor', resolveActorName(outcome.actorId, stage)),
+                xmlElement('Faction', resolveFactionName(outcome.factionId, stage)));
+        case 'roleChange': {
+            const roleName = outcome.role && outcome.role.trim().length > 0 ? outcome.role : 'None';
+            return xmlElement('RoleChange',
+                xmlElement('Actor', resolveActorName(outcome.actorId, stage)),
+                xmlElement('Role', roleName));
+        }
+        case 'movement':
+            return xmlElement('Movement',
+                xmlElement('Actor', resolveActorName(outcome.actorId, stage)),
+                xmlElement('Destination', resolveLocationName(outcome.factionId || outcome.moduleId, stage)));
+        case 'newModule':
+            if (!outcome.module?.moduleName || !outcome.module?.roleName || !outcome.module?.description) return null;
+            return xmlElement('NewModule',
+                xmlElement('Name', outcome.module.moduleName),
+                xmlElement('Role', outcome.module.roleName),
+                xmlElement('Description', escapeXmlText(outcome.module.description)));
+        case 'newOutfit':
+            if (!outcome.outfit?.outfitName || !outcome.outfit?.description) return null;
+            return xmlElement('NewAppearance',
+                xmlElement('Actor', resolveActorName(outcome.actorId || outcome.outfit.actorId, stage)),
+                xmlElement('Name', outcome.outfit.outfitName),
+                xmlElement('Description', escapeXmlText(outcome.outfit.description)));
+        case 'newActor': {
+            if (!outcome.actor?.name || !outcome.actor?.personality || !outcome.actor?.locationId) return null;
+            return xmlElement('NewCharacter',
+                xmlElement('Name', outcome.actor.name),
+                xmlElement('Location', resolveLocationName(outcome.actor.locationId, stage)),
+                xmlElement('Faction', outcome.actor.factionId ? resolveFactionName(outcome.actor.factionId, stage) : 'None'),
+                xmlElement('Description', escapeXmlText(outcome.actor.personality)));
+        }
+        default:
+            return null;
+    }
+}
 
-            const messageLine = `[${speakerName} turn]${emotionText}${wearsText} ${e.message}`.trim();
-            const outcomeTags = (e.outcomes || [])
-                .map(formatOutcomeTag)
-                .filter((tag): tag is string => !!tag);
+/** Render a script entry in the XML entry format used for prompting and parsing. */
+function formatScriptEntryXml(entry: ScriptEntry, stage?: Stage, index?: number): string {
+    const speakerName = /^narrator$/i.test(entry.speaker || '') ? 'Narrator' :
+        (stage?.getSave().actors[entry.speakerId || '']?.name || (entry.speakerId === 'player' ? stage?.getSave().player.name : '') || entry.speaker || 'Narrator');
+    const children: string[] = [];
+    if (index !== undefined) children.push(xmlElement('Index', String(index)));
+    children.push(xmlElement('Content', escapeXmlText(entry.message)));
+    children.push(xmlElement('Speaker', speakerName));
+    Object.entries(entry.actorEmotions || {}).forEach(([actorName, emotion]) => {
+        children.push(xmlElement('Expression', xmlElement('Actor', actorName), xmlElement('Mood', emotion)));
+    });
+    Object.entries(entry.outfitChanges || {}).forEach(([actorId, outfitId]) => {
+        const actor = stage?.getSave().actors?.[actorId];
+        const outfit = actor?.outfits.find(o => o.id === outfitId);
+        if (actor && outfit) {
+            children.push(xmlElement('Appearance', xmlElement('Actor', actor.name), xmlElement('Outfit', outfit.name)));
+        }
+    });
+    if (entry.moveToModuleId) {
+        children.push(xmlElement('Movement', xmlElement('Actor', 'Scene'), xmlElement('Destination', resolveLocationName(entry.moveToModuleId, stage))));
+    }
+    Object.entries(entry.movements || {}).forEach(([actorId, destinationId]) => {
+        // Actors carried along by a scene move are implied by the Scene movement element.
+        if (entry.moveToModuleId && destinationId === entry.moveToModuleId) return;
+        children.push(xmlElement('Movement', xmlElement('Actor', resolveActorName(actorId, stage)), xmlElement('Destination', resolveLocationName(destinationId, stage))));
+    });
+    (entry.outcomes || []).forEach(outcome => {
+        const element = formatOutcomeElement(outcome, stage);
+        if (element) children.push(element);
+    });
+    return `${XML_INDENT}<Entry>\n${children.map(child => `${XML_INDENT}${XML_INDENT}${child}`).join('\n')}\n${XML_INDENT}</Entry>`;
+}
 
-            return outcomeTags.length > 0 ? `${messageLine}\n${outcomeTags.join('\n')}` : messageLine;
-        }).join('\n')
-        : '(None so far)';
+function formatScriptEntriesXml(entries: ScriptEntry[], stage?: Stage, includeIndices: boolean = false): string {
+    return `<Entries>\n${entries.map((entry, index) => formatScriptEntryXml(entry, stage, includeIndices ? index + 1 : undefined)).join('\n')}\n</Entries>`;
+}
+
+function buildScriptLog(skit: SkitData, additionalEntries: ScriptEntry[] = [], stage?: Stage): string {
+    const entries = [...(skit.script || []), ...additionalEntries];
+    return entries.length > 0 ? formatScriptEntriesXml(entries, stage) : '(None so far)';
 }
 
 /**
@@ -393,158 +498,84 @@ function getCurrentActorEmotions(skit: SkitData, upToIndex: number = -1): {[acto
     return currentEmotions;
 }
 
-function processSceneMovementTag(rawTag: string, stage: Stage): string | null {
-    const sceneMovementRegex = /^SCENE\s+MOVES\s+to\s+(.+)$/i;
-    const sceneMovementMatch = sceneMovementRegex.exec(rawTag);
-    if (!sceneMovementMatch) return null;
-
-    const destinationName = sceneMovementMatch[1].trim();
+/** Resolve a module name (as written by the LLM) to a module ID. */
+function resolveModuleByName(destinationName: string, stage: Stage): string | null {
     const modules = stage.getLayout().getModulesWhere(m => !!m.getAttribute('name'));
-    const modulesWithName = modules.map(m => ({
-        name: `${m.getAttribute('name') || ''} ${m.type}`.trim(),
-        module: m
-    }));
-    const targetModuleMatch = findBestNameMatch(destinationName, modulesWithName);
-
-    if (!targetModuleMatch) {
-        console.warn(`Could not find module matching scene move destination: ${destinationName}`);
-        return null;
-    }
-
-    console.log(`Scene movement detected: scene moves to ${targetModuleMatch.module.getAttribute('name')} (${targetModuleMatch.module.id})`);
-    return targetModuleMatch.module.id;
+    const candidates = modules.flatMap(m => [
+        { name: m.getAttribute('name') || '', module: m },
+        { name: `${m.getAttribute('name') || ''} ${m.type}`.trim(), module: m }
+    ]).filter(candidate => candidate.name.length > 0);
+    return findBestNameMatch(destinationName, candidates)?.module.id || null;
 }
 
 /**
- * Process an appearance tag and return actor/outfit IDs if valid.
- * Format: [Character Name wears Appearance Name]
- */
-function processWearTag(rawTag: string, stage: Stage): { actorId: string; outfitId: string } | null {
-    const wearRegex = /^([^[\]]+?)\s+wears\s+(.+)$/i;
-    const wearMatch = wearRegex.exec(rawTag);
-    if (!wearMatch) return null;
-
-    const characterName = wearMatch[1].trim();
-    const appearanceName = wearMatch[2].trim();
-    const allActors: Actor[] = Object.values(stage.getSave().actors);
-    const matchedActor = findBestNameMatch(characterName, allActors);
-
-    if (!matchedActor) {
-        console.warn(`Could not find actor matching wears tag character: ${characterName}`);
-        return null;
-    }
-
-    const matchedOutfit = findBestNameMatch(
-        appearanceName,
-        matchedActor.outfits.map(outfit => ({ name: outfit.name, outfit }))
-    );
-
-    if (!matchedOutfit) {
-        console.warn(`Could not find outfit matching wears tag appearance "${appearanceName}" for ${matchedActor.name}; discarding tag.`);
-        return null;
-    }
-
-    return { actorId: matchedActor.id, outfitId: matchedOutfit.outfit.id };
-}
-
-/**
- * Process a movement tag and return the destination module/faction ID if valid.
- * @param rawTag - The raw tag content (without brackets)
+ * Resolve a movement destination for an actor into a module or faction ID.
+ * @param actor - The actor who is moving
+ * @param destinationName - The destination as written by the LLM (module name, faction name, quarters, "Here", etc.)
  * @param stage - The Stage object for accessing save data and layout
  * @param skit - The current skit data
- * @returns An object with actorId and destinationId, or null if invalid
+ * @param currentSceneModuleId - The module the scene is currently set in (used for "Here")
+ * @returns A module or faction ID, or null if the destination could not be resolved
  */
-function processMovementTag(rawTag: string, stage: Stage, skit: SkitData | undefined, currentSceneModuleId?: string): { actorId: string; destinationId: string } | null {
-    // Look for movement tags: [Character Name moves to Module Name]
-    const movementRegex = /^([^[\]]+?)\s+moves\s+to\s+(.+)$/i;
-    const movementMatch = movementRegex.exec(rawTag);
-    if (!movementMatch) return null;
-    
-    const characterName = movementMatch[1].trim();
-    const destinationName = movementMatch[2].trim();
-    
-    // Find matching actor using findBestNameMatch
+function resolveMovementDestination(actor: Actor, destinationName: string, stage: Stage, skit: SkitData, currentSceneModuleId?: string): string | null {
     const allActors: Actor[] = Object.values(stage.getSave().actors);
-    const matched = findBestNameMatch(characterName, allActors);
-    if (!matched) {
-        console.warn(`Could not find actor matching: ${characterName}`);
-        return null;
-    }
-    
-    // Resolve destination module
-    let destinationModuleId = '';
-    
-    // Check if it's a quarters reference (e.g., "Susan's quarters" or "quarters")
-    const quartersMatch = /^(.+?)'s\s+quarters$/i.exec(destinationName);
+    const trimmedDestination = destinationName.trim();
+    const lowerDestination = trimmedDestination.toLowerCase();
+    let destinationId = '';
+
+    const quartersMatch = /^(.+?)'s\s+quarters$/i.exec(trimmedDestination);
     if (quartersMatch) {
         // Specific character's quarters
         const quartersOwnerName = quartersMatch[1].trim();
         const quartersOwner = findBestNameMatch(quartersOwnerName, allActors);
         if (quartersOwner) {
-            // Find the quarters module owned by this actor
-            const quartersModule = stage.getLayout().getModulesWhere(m => 
+            const quartersModule = stage.getLayout().getModulesWhere(m =>
                 m.type === 'quarters' && m.ownerId === quartersOwner.id
             )[0];
             if (quartersModule) {
-                destinationModuleId = quartersModule.id;
+                destinationId = quartersModule.id;
             } else {
                 console.warn(`${quartersOwner.name} has no quarters assigned`);
             }
         } else {
             console.warn(`Could not find quarters owner: ${quartersOwnerName}`);
         }
-    } else if (destinationName.toLowerCase().endsWith('quarters') || ['home', 'their room', 'another module', 'elsewhere'].includes(destinationName.toLowerCase())) {
+    } else if (lowerDestination.endsWith('quarters') || ['home', 'their room', 'another module', 'elsewhere'].includes(lowerDestination)) {
         // Character's own quarters (if they have any)
-        const ownQuarters = stage.getLayout().getModulesWhere(m => 
-            m.type === 'quarters' && m.ownerId === matched.id
+        const ownQuarters = stage.getLayout().getModulesWhere(m =>
+            m.type === 'quarters' && m.ownerId === actor.id
         )[0];
         if (ownQuarters) {
-            destinationModuleId = ownQuarters.id;
+            destinationId = ownQuarters.id;
         } else {
-            console.warn(`${matched.name} has no quarters assigned`);
+            console.warn(`${actor.name} has no quarters assigned`);
         }
-    } else if (destinationName.toLowerCase() === 'parc') {
+    } else if (lowerDestination === 'parc') {
         // Move to comms by default for vague "station" references
-        destinationModuleId = stage.getSave().layout.getModulesWhere(module => module.type === 'comms')[0]?.id || skit?.moduleId || '';
-    } else if (skit && ['here', 'this module', 'this location', 'this area', 'current module'].includes(destinationName.toLowerCase())) {
-        // Move to current skit module
-        destinationModuleId = currentSceneModuleId || getCurrentSceneModuleId(skit, -1) || skit.moduleId || '';
+        destinationId = stage.getSave().layout.getModulesWhere(module => module.type === 'comms')[0]?.id || skit.moduleId || '';
+    } else if (['here', 'this module', 'this location', 'this area', 'current module'].includes(lowerDestination)) {
+        destinationId = currentSceneModuleId || getCurrentSceneModuleId(skit, -1) || skit.moduleId || '';
     } else {
-        // Try to find a module by type name
-        // Use findBestNameMatch:
-        const modules = stage.getLayout().getModulesWhere(m => !!m.getAttribute('name'));
-        const modulesWithName = modules.map(m => ({ name: m.getAttribute('name') || '', module: m }));
-        const targetModuleMatch = findBestNameMatch(destinationName, modulesWithName);
-        if (targetModuleMatch) {
-            const targetModule = targetModuleMatch.module;
-            destinationModuleId = targetModule.id;
-            console.log(`Movement detected: ${matched.name} moves to module ${targetModule.getAttribute('name')} (${targetModule.id})`);
+        const moduleId = resolveModuleByName(trimmedDestination, stage);
+        if (moduleId) {
+            destinationId = moduleId;
         } else {
             // If no module found, check if it matches a faction name using best match logic
-            console.log(`No module matched for destination: ${destinationName}, checking factions.`);
-            const matchingFaction = findBestNameMatch(
-                destinationName,
-                Object.values(stage.getSave().factions)
-            );
+            const matchingFaction = findBestNameMatch(trimmedDestination, Object.values(stage.getSave().factions));
             if (matchingFaction) {
-                destinationModuleId = matchingFaction.id;
-                console.log(`Movement detected: ${matched.name} leaves to faction ${matchingFaction.name} (${matchingFaction.id})`);
+                destinationId = matchingFaction.id;
+                console.log(`Movement detected: ${actor.name} leaves to faction ${matchingFaction.name} (${matchingFaction.id})`);
             } else {
-                console.warn(`Could not find module or faction matching: ${destinationName}`);
+                console.warn(`Could not find module or faction matching: ${trimmedDestination}`);
             }
         }
     }
-    
-    // Return movement data if valid destination found
-    if (destinationModuleId) {
-        if (!stage.getSave().factions[destinationModuleId]) {
-            // Only log for modules, not factions (already logged above)
-            console.log(`Movement detected: ${matched.name} moves to ${destinationName} (${destinationModuleId})`);
-        }
-        return { actorId: matched.id, destinationId: destinationModuleId };
+
+    if (destinationId && !stage.getSave().factions[destinationId]) {
+        console.log(`Movement detected: ${actor.name} moves to ${trimmedDestination} (${destinationId})`);
     }
-    
-    return null;
+
+    return destinationId || null;
 }
 
 // Weird place for this because I'm using it all over.
@@ -713,95 +744,129 @@ export function buildSkitPrompt(skit: SkitData, stage: Stage, historyLength: num
 }
 
 function buildOutcomeTagRules(exampleActor: string): string {return `\n#Character Stat Changes:#\n` +
-                            `Identify any changes to character stats implied by this entry. For each change, output a line in the following format:\n` +
-                            `[<characterName>: <stat> +<value>(, ...)]` +
-                            `Where <stat> is the name of the stat to be changed, and <value> is the amount to increase or decrease the stat by (positive or negative). ` +
-                            `Multiple stat changes can be included in a single tag, separated by commas. Similarly, multiple character tags can be provided in the output.` +
+                            `Identify any changes to character stats implied by an entry. For each change, include an element in the following format:\n` +
+                            `<StatChange><Actor>characterName</Actor><Stat>statName</Stat><Amount>+value</Amount></StatChange>\n` +
+                            `Where Stat is the name of the stat to be changed, and Amount is the amount to increase or decrease the stat by (positive or negative). ` +
+                            `Use one StatChange element per stat; multiple StatChange elements can be included in a single entry.\n` +
                             `Full Examples:\n` +
-                            `[${exampleActor}: brawn +1, charm +2]\n` +
-                            `[${exampleActor}: lust -1]\n` +
+                            `<StatChange><Actor>${exampleActor}</Actor><Stat>brawn</Stat><Amount>+1</Amount></StatChange>\n` +
+                            `<StatChange><Actor>${exampleActor}</Actor><Stat>lust</Stat><Amount>-1</Amount></StatChange>\n` +
 
                             `\n#Station Stat Changes:#\n` +
-                            `Identify any changes to PARC station stats implied or indicated by each entry. Ignore lines from the entry that simply illustrate the current stats, ` +
-                            `and instead focus on changes or developments in the PARC's situation or operations. For each change, output a line in the following format:\n` +
-                            `[STATION: <stat> +<value>(, ...)]` +
-                            `Where <stat> is the name of the station stat to be changed, and <value> is the amount to increase or decrease the stat by (positive or negative). ` +
-                            `Multiple stat changes can be included in a single tag, separated by commas.` +
+                            `Identify any changes to PARC station stats implied or indicated by an entry. Ignore content that simply illustrates the current stats, ` +
+                            `and instead focus on changes or developments in the PARC's situation or operations. For each change, include an element in the following format:\n` +
+                            `<StationStatChange><Stat>statName</Stat><Amount>+value</Amount></StationStatChange>\n` +
+                            `Where Stat is the name of the station stat to be changed, and Amount is the amount to increase or decrease the stat by (positive or negative). ` +
+                            `Use one StationStatChange element per stat.\n` +
                             `Full Examples:\n` +
-                            `[STATION: Systems +2, Comfort +1]\n` +
-                            `[STATION: Security -1]\n` +
+                            `<StationStatChange><Stat>Systems</Stat><Amount>+2</Amount></StationStatChange>\n` +
+                            `<StationStatChange><Stat>Security</Stat><Amount>-1</Amount></StationStatChange>\n` +
 
                             `\n#Faction Reputation Changes:#\n` +
-                            `Identify any changes to the PARC's reputation with factions implied by each entry. For each change, output a line in the following format:\n` +
-                            `[FACTION: <factionName> +<value>]\n` +
-                            `Where <factionName> is the name of the faction with whom the PARC's reputation is changing, and <value> is the amount to increase or decrease the reputation by (positive or negative). ` +
+                            `Identify any changes to the PARC's reputation with factions implied by an entry. For each change, include an element in the following format:\n` +
+                            `<FactionReputation><Faction>factionName</Faction><Amount>+value</Amount></FactionReputation>\n` +
+                            `Where Faction is the name of the faction with whom the PARC's reputation is changing, and Amount is the amount to increase or decrease the reputation by (positive or negative). ` +
                             `Reputation is a value between 1 and 10, representing the faction's opinion of the PARC, and changes are incremental. If the faction is cutting ties with the PARC, provide a large negative value. ` +
-                            `Multiple faction tags can be provided in the output if, for instance, improving in the esteem of one faction inherently reduces the opinion of a rival.` +
+                            `Multiple FactionReputation elements can be provided if, for instance, improving in the esteem of one faction inherently reduces the opinion of a rival.\n` +
                             `Full Examples:\n` +
-                            `[FACTION: Stellar Concord +1]\n` +
-                            `[FACTION: Shadow Syndicate -2]\n` +
+                            `<FactionReputation><Faction>Stellar Concord</Faction><Amount>+1</Amount></FactionReputation>\n` +
+                            `<FactionReputation><Faction>Shadow Syndicate</Faction><Amount>-2</Amount></FactionReputation>\n` +
 
                             `\n#Character Faction Change:#\n` +
-                            `If a character has changed faction affiliations in an entry, output a line in the following format:\n` +
-                            `[CHARACTER NAME: JOINED <factionName or PARC>]\n` +
-                            `Where <factionName or PARC> is the name of the faction the character has joined, or "PARC" if they have left a faction to join the station itself. ` +
+                            `If a character has changed faction affiliations in an entry, include an element in the following format:\n` +
+                            `<FactionChange><Actor>characterName</Actor><Faction>factionName or PARC</Faction></FactionChange>\n` +
+                            `Where Faction is the name of the faction the character has joined, or "PARC" if they have left a faction to join the station itself.\n` +
                             `Full Examples:\n` +
-                            `[${exampleActor}: JOINED Stellar Concord]\n` +
-                            `[${exampleActor}: JOINED PARC]` +
-                            `\n\nThis tag indicates an official change in allegiance/affiliation/ownership/possession of the named character. ` +
-                            `Consider this tag when the script depicts: ` +
+                            `<FactionChange><Actor>${exampleActor}</Actor><Faction>Stellar Concord</Faction></FactionChange>\n` +
+                            `<FactionChange><Actor>${exampleActor}</Actor><Faction>PARC</Faction></FactionChange>\n` +
+                            `This element indicates an official change in allegiance/affiliation/ownership/possession of the named character. ` +
+                            `Consider this element when the script depicts: ` +
                             `\n - A patient taking a permanent position with a faction.` +
                             `\n - A faction representative defecting to the PARC.` +
                             `\n - A character being formally recruited or dismissed.` +
                             `\n - A character being sold to or imprisoned by a faction.\n` +
 
                             `\n#Character Role Change:#\n` +
-                            `If a character's role on the station changes as a result of this entry (e.g., a patient has been assigned to a staff position), output a line in the following format:\n` +
-                            `[CHARACTER NAME: ROLE <roleName>]\n` +
-                            `Where <roleName> is the name of the new role assigned to the character. ` +
-                            `Full Example:\n` +
-                            `[${exampleActor}: ROLE Liaison]\n` +
-                            `[${exampleActor}: ROLE None]\n` +
-                            `The role name must directly match an existing role defined by the station's current modules (or "None," if a character's role is being removed by this tag).\n` +
-
-                            `\n#Character Movement/Departure:#\n` +
-                            `If the content depicts or implies that a character has departed the PARC or moved to a different faction (or such departure appears imminent), include final movement tags here.` +
-                            `[CHARACTER NAME moves to <module name|faction name>]\n` +
-                            `Full Example:\n` +
-                            `[${exampleActor} moves to Stellar Concord]\n` +
-                            `[${exampleActor} moves to Comms]\n` +
-                            `These tags ensure that the gamestate location data reflects the scene's events; it is especially important to include movement tags for any characters leaving on or returning from missions; ` +
-                            `remember that moving "to" a faction is an abstract location representing a task on that faction's behalf, whether that task is at the faction location or elsewhere entirely.` +
+                            `If a character's role on the station changes as a result of an entry (e.g., a patient has been assigned to a staff position), include an element in the following format:\n` +
+                            `<RoleChange><Actor>characterName</Actor><Role>roleName</Role></RoleChange>\n` +
+                            `Where Role is the name of the new role assigned to the character.\n` +
+                            `Full Examples:\n` +
+                            `<RoleChange><Actor>${exampleActor}</Actor><Role>Liaison</Role></RoleChange>\n` +
+                            `<RoleChange><Actor>${exampleActor}</Actor><Role>None</Role></RoleChange>\n` +
+                            `The role name must directly match an existing role defined by the station's current modules (or "None," if a character's role is being removed).\n` +
 
                             `\n#New Module Definition:#\n` +
                             `If the content involves the conception or design of a new module for the station ` +
                             `(e.g., a character requests a specific new space, or a new role is being established which requires a dedicated workspace, or a character discusses plans for a new module), ` +
-                            `this tag is used to define the proposed module name and a new crew role to go with it; both the name and role must be distinct from existing modules and roles.\n` +
-                            `[NEW MODULE: <moduleName> | ROLE <roleName> | DESCRIPTION <briefDescription>]\n` +
-                            `Full Example:\n` +
-                            `[NEW MODULE: MedBay | ROLE Medic | DESCRIPTION A small medical bay equipped for basic treatments and check-ups.]\n` +
-                            `[NEW MODULE: Lounge | ROLE Social Coordinator | DESCRIPTION A comfortable lounge area for relaxation and socialization among staff and patients.]\n` +
-                            `This tag allows the game engine to create new modules dynamically based on entry events, expanding the station's capabilities and accommodating new character roles as needed.\n` +
+                            `this element defines the proposed module name and a new crew role to go with it; both the name and role must be distinct from existing modules and roles.\n` +
+                            `<NewModule><Name>moduleName</Name><Role>roleName</Role><Description>briefDescription</Description></NewModule>\n` +
+                            `Full Examples:\n` +
+                            `<NewModule><Name>MedBay</Name><Role>Medic</Role><Description>A small medical bay equipped for basic treatments and check-ups.</Description></NewModule>\n` +
+                            `<NewModule><Name>Lounge</Name><Role>Social Coordinator</Role><Description>A comfortable lounge area for relaxation and socialization among staff and patients.</Description></NewModule>\n` +
+                            `This element allows the game engine to create new modules dynamically based on scene events, expanding the station's capabilities and accommodating new character roles as needed.\n` +
 
                             `\n#New Appearance Definition:#\n` +
-                            `If the content establishes a new look for a character(s) (for example, a marked physical change) or suggests the need for an alternative appearance (such as a new uniform)—which is not represented in their current "Other Appearances" list—, utilize this tag for each new look:\n` +
-                            `[NEW APPEARANCE: <characterName> | NAME <appearanceName> | DESCRIPTION <physicalDescription>]\n` +
+                            `If the content establishes a new look for a character (for example, a marked physical change) or suggests the need for an alternative appearance (such as a new uniform)—which is not represented in their current "Other Appearances" list—, include this element for each new look:\n` +
+                            `<NewAppearance><Actor>characterName</Actor><Name>appearanceName</Name><Description>physicalDescription</Description></NewAppearance>\n` +
                             `Full Example:\n` +
-                            `[NEW APPEARANCE: ${exampleActor} | NAME Mission Armor | DESCRIPTION Reinforced tactical plating over a dark undersuit with compact shoulder lights and weathered gloves.]\n` +
-                            `The DESCRIPTION should focus on concise physical details, including intrinsic character details: body type, skin tone, hair style, eye color, etc., in addition to clothing elements and accessories.\n` +
+                            `<NewAppearance><Actor>${exampleActor}</Actor><Name>Mission Armor</Name><Description>Reinforced tactical plating over a dark undersuit with compact shoulder lights and weathered gloves.</Description></NewAppearance>\n` +
+                            `The Description should focus on concise physical details, including intrinsic character details: body type, skin tone, hair style, eye color, etc., in addition to clothing elements and accessories.\n` +
 
                             `\n#New Character Definition:#\n` +
-                            `If the content introduces a new character to the story, include a tag in the following format:\n` +
-                            `[NEW CHARACTER: <characterName> | LOCATION <moduleName or factionName> | FACTION <factionName> | DESCRIPTION <briefDescription>]\n` +
+                            `If the content introduces a new character to the story, include an element in the following format:\n` +
+                            `<NewCharacter><Name>characterName</Name><Location>moduleName or factionName</Location><Faction>factionName or None</Faction><Description>briefDescription</Description></NewCharacter>\n` +
                             `Full Example:\n` +
-                            `[NEW CHARACTER: Alex Mercer | LOCATION Some Faction Name | FACTION Some Faction Name | DESCRIPTION A resourceful engineer with a knack for improvisation, sporting a rugged look with short-cropped hair and a perpetual five o'clock shadow.]\n` +
-                            `This tag allows the game engine to create new characters dynamically based on entry events, expanding the cast and introducing new dynamics to the story as needed. Location is often a faction or module where the character is initially present. Faction is an optional field to indicate if the character belongs to one of the established factions and not to the PARC; it may be provided as a faction name or faction ID. ` +
+                            `<NewCharacter><Name>Alex Mercer</Name><Location>Some Faction Name</Location><Faction>Some Faction Name</Faction><Description>A resourceful engineer with a knack for improvisation, sporting a rugged look with short-cropped hair and a perpetual five o'clock shadow.</Description></NewCharacter>\n` +
+                            `This element allows the game engine to create new characters dynamically based on scene events, expanding the cast and introducing new dynamics to the story as needed. ` +
+                            `Location is often a faction or module where the character is initially present. Faction indicates whether the character belongs to one of the established factions rather than to the PARC; use "None" for PARC characters.` +
 
                             `\n\n` +
-                            `Tags should be a fair representation of the content's direct or implied events. ` +
+                            `Outcome elements should be a fair representation of the content's direct or implied events. ` +
                             `Bear in mind the somewhat abstract nature of character and station stats when determining reasonable changes. ` +
                             `All stats (station and character) exist on a scale of 1-10, with 1 being the lowest and 10 being the highest possible value; ` +
                             `typically, changes should be minor (+/- 1 or 2) at a time, unless something dramatic occurs.`};
+
+function buildCueElementRules(): string {
+    return `Each script entry is an <Entry> element within a single <Entries> root element. Every entry contains a <Content> element (the narrative prose and dialogue for that entry) ` +
+        `and a <Speaker> element (the name of the character speaking or acting in the entry, or "Narrator" for general narration). ` +
+        `Within the same entry, after Content and Speaker, you may include these special cue elements to trigger desired behaviors in the game engine. ` +
+        `\n\n#Expression Element:#\n` +
+            `Expression elements should be used to indicate visible emotional shifts in a character's appearance using a single-word mood. Recognized moods: ${Object.values(Emotion).join(', ')}.\n` +
+            `<Expression><Actor>characterName</Actor><Mood>mood</Mood></Expression>` +
+        `\n\n#Appearance Element:#\n` +
+            `Appearance elements should be used when a character changes outfit or appearance. ` +
+            `When establishing a character at the beginning of a scene or when moving them to this location with a Movement element, ` +
+            `give special consideration to the inclusion of an Appearance element to explicitly call out an appropriate look. ` +
+            `The Outfit must be found under the specified character—either their current appearance or one of their listed alternatives.\n` +
+            `<Appearance><Actor>characterName</Actor><Outfit>appearanceName</Outfit></Appearance>` +
+        `\n\n#Movement Element:#\n` +
+            `A Movement element must be used when an Absent Character enters the scene, a present character leaves or moves to a different module on the station, ` +
+            `or when a character moves to another faction, abstractly representing any faction mission or time away. ` +
+            `If "Scene" is used as the Actor, it indicates that the scene itself is moving to a different location, and all present characters are moving with it.\n` +
+            `<Movement><Actor>characterName or Scene</Actor><Destination>locationName or factionName or Here or Another module</Destination></Movement>` +
+        `\n\n#Text Style Tags:#\n` +
+            `Within Content, special style keywords can be included in square brackets to indicate that the surrounded text should be styled in a particular way, such as shouting or whispering.\n` +
+            `The game engine will style recognized tags appropriately. An empty tag ([]) resets the text style to default. All known styles:\n` +
+            `arcane - Adorned with mystical symbols and a shimmering effect, ideal for magical or mysterious dialogue.\n` +
+            `burn - Smoldering, flickering effect, conveying heat or destruction.\n` +
+            `flutter - A light, airy effect with gentle movement, perfect for whimsical or romantic moments.\n` +
+            `glitch - Digital distortion and static effects, ideal for technological malfunctions or cyberpunk text.\n` +
+            `hologram - A glowing scanline effect for AI or digital communications.\n` +
+            `quake - Shaking text, indicating fear, danger, shock, or instability.\n` +
+            `shine - A radiant glow and sparkling effect, perfect for moments of awe, beauty, or revelation.\n` +
+            `shout - A bold, larger font and a bright color, conveying loudness or intensity.\n` +
+            `sigh - A soft, fading effect, ideal for sighs, tiredness, or resignation.\n` +
+            `spooky - Wavy, bouncy text, ideal for moments of suspense, eeriness, or simply awe.\n` +
+            `tears - A watery effect and soft colors, evoking sadness or emotional vulnerability.\n` +
+            `whisper - A smaller, italicized font with a muted color, suggesting secrecy or softness.\n` +
+            `zalgo - Accented with archaic symbols and corrupted effects, often used for horror or demonic themes.\n` +
+            `[styleName]Text to be styled[]` +
+        `\n\n#Cue Notes:#\n` +
+        `For all Movement elements, the Destination should be the name of an existing module (e.g., 'Comms', 'Infirmary', 'Lounge'), a character's quarters (e.g., 'Susan's quarters' or just 'quarters' for their own), or simply "Here" to move to the scene's location or "Another module" to leave this area. ` +
+        `If a faction name is used as the Destination, it indicates that the character is departing from the PARC itself, typically to visit a faction or engage in a mission or job on that faction's behalf (use the faction name as the destination, even when the job is not "at" the faction). ` +
+        `The game engine relies upon Movement elements to update character locations and visually display character presence in scenes, so it is essential to use these elements when Absent Characters enter the scene, Present Characters leave, or the scene itself relocates. ` +
+        `Cue and outcome elements are not presented to users, so the narrative Content should also organically mention characters entering, exiting, or relocating.`;
+}
 
 function shouldPreserveUnprocessedTag(rawTag: string): boolean {
     // Keep empty reset tags (`[]`) and single-word text style tags (e.g. `[shout]`).
@@ -814,331 +879,481 @@ function stripNonStyleTags(text: string): string {
     );
 }
 
-function parseOutcomeTag(text: string, stage: Stage, skit: SkitData): Outcome[] | null {
-    const allActors = Object.values(stage.getSave().actors);
-    const allFactions = Object.values(stage.getSave().factions);
-    const currentSceneModuleForAnalysis = getCurrentSceneModuleId(skit, -1);
-    const availableActors: Actor[] = Object.values(stage.getSave().actors);
-
-    if (!text) return null;
-
-    const factionTagRegex = /FACTION:\s*([^+\-]+)\s*([+\-]\s*\d+)/i;
-    const factionMatch = factionTagRegex.exec(text);
-    if (factionMatch) {
-        console.log(`Parsing faction reputation change from tag: ${text}`);
-        const factionNameRaw = factionMatch[1].trim();
-        const reputationChange = parseInt(factionMatch[2].replace(/\s+/g, ''), 10) || 0;
-        const matchedFaction = findBestNameMatch(factionNameRaw, allFactions);
-        console.log(`Matched faction: ${matchedFaction ? matchedFaction.name : 'None'}, Reputation change: ${reputationChange}`);
-        if (matchedFaction && reputationChange !== 0) {
-            return [{
-                type: 'factionReputation',
-                factionId: matchedFaction.id,
-                amount: reputationChange
-            }];
-        }
-    }
-
-    const joinedRegex = /(.+?):\s*JOINED\s+(.+)/i;
-    const joinedMatch = joinedRegex.exec(text);
-    if (joinedMatch) {
-        const characterNameRaw = joinedMatch[1].trim();
-        const factionNameRaw = joinedMatch[2].trim();
-        const matchedActor = findBestNameMatch(characterNameRaw, allActors);
-        if (matchedActor) {
-            let newFactionId = '';
-            if (factionNameRaw.toUpperCase() !== 'PARC') {
-                const matchedFaction = findBestNameMatch(factionNameRaw, allFactions);
-                if (matchedFaction) {
-                    newFactionId = matchedFaction.id;
-                }
-            }
-            return [{
-                type: 'factionChange',
-                actorId: matchedActor.id,
-                factionId: newFactionId
-            }];
-        }
-        return null;
-    }
-
-    const roleRegex = /(.+?):\s*ROLE\s+(.+)/i;
-    const roleMatch = roleRegex.exec(text);
-    if (roleMatch) {
-        const characterNameRaw = roleMatch[1].trim();
-        const roleNameRaw = roleMatch[2].trim();
-        const matchedActor = findBestNameMatch(characterNameRaw, allActors);
-        const currentRole = matchedActor ? getRole(matchedActor, stage.getSave()) : null;
-        const matchedRole = findBestNameMatch(roleNameRaw, stage.getSave().layout.getModulesWhere(m => true).map(m => ({ name: m.getAttribute('role') || '' })));
-        const newRole = ['NONE', 'PATIENT', 'OCCUPANT'].includes(roleNameRaw.toUpperCase()) ? '' : matchedRole?.name || '';
-        if (matchedActor && currentRole !== newRole) {
-            return [{
-                type: 'roleChange',
-                actorId: matchedActor.id,
-                role: newRole
-            }];
-        }
-        return null;
-    }
-
-    const newModuleRegex = /NEW MODULE:\s*([^|]+)\|\s*ROLE\s+([^|]+)\|\s*DESCRIPTION\s+(.+)/i;
-    const newModuleMatch = newModuleRegex.exec(text);
-    if (newModuleMatch) {
-        console.log('New Module tag detected:', text);
-        const moduleName = newModuleMatch[1].trim();
-        const roleName = newModuleMatch[2].trim();
-        const description = newModuleMatch[3].trim();
-        if (moduleName && roleName && description) {
-            console.log(`Parsing new module definition from tag: ${text}: Module Name: ${moduleName}, Role Name: ${roleName}, Description: ${description}`);
-            const existingModules = Object.values(MODULE_TEMPLATES).map(m => ({ name: m.name }));
-            const similarModule = findBestNameMatch(moduleName, existingModules);
-            // Currently, allow for duplicate roles. Only block non-roles.
-            const similarRole = findBestNameMatch(roleName, [{ name: 'NONE' }, { name: 'NOT APPLICABLE' }, { name: 'N/A' }]); //, ...Object.values(MODULE_TEMPLATES).map(m => ({ name: m.role || 'NOT APPLICABLE' }))]);
-            if (!similarModule && !similarRole) {
-                return [{
-                    type: 'newModule',
-                    module: {
-                        id: generateUuid(),
-                        moduleName,
-                        roleName,
-                        description
-                    }
-                }];
-            } else {
-                console.log(`Something too similar: ${similarModule ? `Module: ${similarModule.name}` : ''} ${similarRole ? `Role: ${similarRole.name}` : ''}`);
-            }
-        }
-    }
-
-    const newAppearanceRegex = /NEW APPEARANCE:\s*([^|]+)\|\s*NAME\s+([^|]+)\|\s*DESCRIPTION\s+(.+)/i;
-    const newAppearanceMatch = newAppearanceRegex.exec(text);
-    if (newAppearanceMatch) {
-        const characterName = newAppearanceMatch[1].trim();
-        const appearanceName = newAppearanceMatch[2].trim();
-        const appearanceDescription = newAppearanceMatch[3].trim();
-        const matchedActor = findBestNameMatch(characterName, allActors);
-        if (matchedActor) {
-            const similarOutfit = findBestNameMatch(
-                appearanceName,
-                matchedActor.outfits.map(outfit => ({ name: outfit.name, outfit }))
-            );
-            if (!similarOutfit) {
-                return [{
-                    type: 'newOutfit',
-                    actorId: matchedActor.id,
-                    outfit: {
-                        id: generateUuid(),
-                        actorId: matchedActor.id,
-                        outfitName: appearanceName,
-                        description: appearanceDescription
-                    }
-                }];
-            }
-        }
-    }
-
-    const newCharacterRegex = /NEW CHARACTER:\s*([^|]+)\|\s*LOCATION\s+([^|]+)(?:\|\s*FACTION\s*([^|]*))?\|\s*DESCRIPTION\s+(.+)/i;
-    const newCharacterMatch = newCharacterRegex.exec(text);
-    if (newCharacterMatch) {
-        const characterName = newCharacterMatch[1].trim();
-        const locationName = newCharacterMatch[2].trim();
-        const factionInput = (newCharacterMatch[3] || '').trim();
-        const personality = newCharacterMatch[4].trim();
-        console.log(`New Character tag detected: ${text}`);
-
-        if (characterName && personality) {
-            // Reject obvious duplicates by name against the current cast.
-            console.log(`Parsing new character definition from tag: ${text}: Character Name: ${characterName}, Location Name: ${locationName}, Personality: ${personality}`);
-            const similarActor = findBestNameMatch(characterName, [...allActors, {name: stage.getSave().player.name, id: 'player'}]);
-            if (similarActor) {
-                console.log(`Too similar character name found for new character tag: ${similarActor.name}`);
-                return null;
-            }
-
-            let moduleId = '';
-
-            const modules = stage.getLayout().getModulesWhere(m => !!m.getAttribute('name'));
-            const modulesWithAliases = modules.flatMap(module => [
-                { name: module.getAttribute('name') || '', module },
-                { name: module.type || '', module },
-                { name: `${module.getAttribute('name') || ''} ${module.type}`.trim(), module }
-            ]).filter(candidate => candidate.name.trim().length > 0);
-
-            const matchedModule = findBestNameMatch(locationName, modulesWithAliases);
-            if (matchedModule) {
-                moduleId = matchedModule.module.id;
-            } else if (['HERE', 'THIS MODULE', 'CURRENT MODULE', 'THIS LOCATION'].includes(locationName.toUpperCase())) {
-                moduleId = currentSceneModuleForAnalysis || skit.moduleId || '';
-            } else {
-                const matchedFaction = findBestNameMatch(locationName, allFactions);
-                if (matchedFaction) {
-                    // `moduleId` doubles as a location ID for this outcome; faction IDs are valid locations.
-                    moduleId = matchedFaction.id;
-                }
-            }
-            console.log(`Matched location for new character tag: ${moduleId ? (stage.getSave().layout.getModuleById(moduleId)?.getAttribute('name') || stage.getSave().factions[moduleId]?.name || 'Unknown Location') : 'No match found'}`);
-
-            let factionId = '';
-            if (!['PARC', 'NONE', 'NA', ''].includes(factionInput.toUpperCase())) {
-                const directFaction = stage.getSave().factions[factionInput];
-                const matchedFaction = directFaction || findBestNameMatch(factionInput, allFactions);
-                factionId = matchedFaction?.id || '';
-
-                // If FACTION is provided, it must resolve to a valid faction ID.
-                if (!factionId) {
-                    console.log(`Failed to resolve faction for new character tag: ${factionInput}`);
-                    return null;
-                }
-            }
-
-            if (moduleId) {
-                return [{
-                    type: 'newActor',
-                    actor: {
-                        name: characterName,
-                        personality,
-                        locationId: moduleId,
-                        factionId
-                    }
-                }];
-            }
-        }
-    }
-
-    const statChangeRegex = /(.+?):\s*(.+)/i;
-    const statMatch = statChangeRegex.exec(text);
-    if (statMatch) {
-
-        const target = statMatch[1].trim();
-        const payload = statMatch[2].trim();
-        const adjustments = payload.split(',').map(p => p.trim());
-
-        if (target.toUpperCase() === 'STATION' || target.toUpperCase() === 'PARC') {
-            const outcomes: Outcome[] = [];
-            for (const adj of adjustments) {
-                const m = adj.match(/([A-Za-z\s]+)\s*([+-]\s*\d+)/i);
-                if (!m) continue;
-                const statNameRaw = m[1].trim();
-                const num = parseInt(m[2].replace(/\s+/g, ''), 10) || 0;
-                let statKey = statNameRaw.toLowerCase().trim();
-                const enumMatch = Object.values(StationStat).find(s => s.toLowerCase() === statKey || s.toLowerCase().includes(statKey) || statKey.includes(s.toLowerCase()));
-                if (!enumMatch) continue;
-                statKey = enumMatch;
-                outcomes.push({
-                    type: 'stationStat',
-                    stat: statKey as StationStat,
-                    amount: num
-                });
-            }
-            return outcomes.length > 0 ? outcomes : null;
-        }
-
-        const matchedActor = findBestNameMatch(target, availableActors);
-        console.log(`Parsing character stat change from tag: ${text}: Target: ${target}, Matched Actor: ${matchedActor ? matchedActor.name : 'None'}`);
-        if (!matchedActor) return null;
-        const outcomes: Outcome[] = [];
-        for (const adj of adjustments) {
-            const m = adj.match(/([A-Za-z\s]+)\s*([+-]\s*\d+)/i);
-            if (!m) continue;
-            const statNameRaw = m[1].trim();
-            const num = parseInt(m[2].replace(/\s+/g, ''), 10) || 0;
-            let statKey = statNameRaw.toLowerCase().trim();
-            const enumMatch = Object.values(Stat).find(s => s.toLowerCase() === statKey || s.toLowerCase().includes(statKey) || statKey.includes(s.toLowerCase()));
-            if (!enumMatch) continue;
-            statKey = enumMatch;
-            outcomes.push({
-                type: 'actorStat',
-                actorId: matchedActor.id,
-                stat: statKey as Stat,
-                amount: num
-            });
-        }
-        return outcomes.length > 0 ? outcomes : null;
-    }
-
-    // Parse a moves to tag.
-    const props = processMovementTag(text, stage, skit);
-    if (props) {
-        // props.destination could be a faction or a module; need to put it into the Outcome the right way:
-
-        return [{
-            type: 'movement',
-            actorId: props.actorId,
-            factionId: stage.getSave().factions[props.destinationId] ? props.destinationId : undefined,
-            moduleId: stage.getSave().layout.getModuleById(props.destinationId) ? props.destinationId : undefined
-        }];
-    }
-    
-    return null;
+function normalizeContent(text: string): string {
+    let content = decodeXmlEntities(text).replace(/[“”]/g, '"').replace(/[‘’]/g, '\'');
+    // Remove leading or trailing spaces inside [] tags, then drop any bracketed tags that aren't text style tags.
+    content = content.replace(/\[\s*(.*?)\s*\]/g, '[$1]');
+    return stripNonStyleTags(content)
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => line.length > 0)
+        .join('\n');
 }
 
-function parseOutcomeTagsFromText(text: string, stage: Stage, skit: SkitData): Outcome[] {
+function parseAmount(text: string): number {
+    return parseInt((text || '').replace(/[^\d+\-]/g, ''), 10) || 0;
+}
+
+function matchStat<T extends string>(statNameRaw: string, values: T[]): T | undefined {
+    const statKey = (statNameRaw || '').toLowerCase().trim();
+    if (!statKey) return undefined;
+    return values.find(s => s.toLowerCase() === statKey || s.toLowerCase().includes(statKey) || statKey.includes(s.toLowerCase()));
+}
+
+function parseOutcomeElements(entryBlock: string, stage: Stage, skit: SkitData): Outcome[] {
+    const save = stage.getSave();
+    const allActors: Actor[] = Object.values(save.actors);
+    const allFactions = Object.values(save.factions);
     const outcomes: Outcome[] = [];
-    console.log('Parsing outcome tags from text:', text);
- 
-    for (const tag of text.match(/\[[^\]]+\]/g) || []) {
-        const raw = tag.slice(1, -1).trim();
-        console.log(`Found tag: ${tag}`);
-        if (raw) {
-            const parsed = parseOutcomeTag(raw, stage, skit);
-            if (parsed) {
-                console.log('Parsed outcome:', parsed);
-                outcomes.push(...parsed);
+
+    for (const block of extractElements(entryBlock, 'StatChange')) {
+        const actorName = extractElement(block, 'Actor');
+        const matchedActor = findBestNameMatch(actorName, allActors);
+        const stat = matchStat(extractElement(block, 'Stat'), Object.values(Stat));
+        const amount = parseAmount(extractElement(block, 'Amount'));
+        if (matchedActor && stat && amount !== 0) {
+            outcomes.push({ type: 'actorStat', actorId: matchedActor.id, stat, amount });
+        } else {
+            console.warn(`Discarding StatChange element (actor: ${actorName} -> ${matchedActor?.name || 'none'}, stat: ${stat || 'none'}, amount: ${amount})`);
+        }
+    }
+
+    for (const block of extractElements(entryBlock, 'StationStatChange')) {
+        const stat = matchStat(extractElement(block, 'Stat'), Object.values(StationStat));
+        const amount = parseAmount(extractElement(block, 'Amount'));
+        if (stat && amount !== 0) {
+            outcomes.push({ type: 'stationStat', stat, amount });
+        } else {
+            console.warn(`Discarding StationStatChange element (stat: ${stat || 'none'}, amount: ${amount})`);
+        }
+    }
+
+    for (const block of extractElements(entryBlock, 'FactionReputation')) {
+        const factionName = extractElement(block, 'Faction');
+        const matchedFaction = findBestNameMatch(factionName, allFactions);
+        const amount = parseAmount(extractElement(block, 'Amount'));
+        if (matchedFaction && amount !== 0) {
+            outcomes.push({ type: 'factionReputation', factionId: matchedFaction.id, amount });
+        } else {
+            console.warn(`Discarding FactionReputation element (faction: ${factionName} -> ${matchedFaction?.name || 'none'}, amount: ${amount})`);
+        }
+    }
+
+    for (const block of extractElements(entryBlock, 'FactionChange')) {
+        const matchedActor = findBestNameMatch(extractElement(block, 'Actor'), allActors);
+        const factionName = extractElement(block, 'Faction');
+        if (!matchedActor) continue;
+        if (['PARC', 'NONE', ''].includes(factionName.toUpperCase())) {
+            outcomes.push({ type: 'factionChange', actorId: matchedActor.id, factionId: '' });
+        } else {
+            const matchedFaction = findBestNameMatch(factionName, allFactions);
+            if (matchedFaction) {
+                outcomes.push({ type: 'factionChange', actorId: matchedActor.id, factionId: matchedFaction.id });
+            } else {
+                console.warn(`Discarding FactionChange element; unknown faction: ${factionName}`);
             }
         }
+    }
+
+    for (const block of extractElements(entryBlock, 'RoleChange')) {
+        const matchedActor = findBestNameMatch(extractElement(block, 'Actor'), allActors);
+        const roleNameRaw = extractElement(block, 'Role');
+        if (!matchedActor) continue;
+        const currentRole = getRole(matchedActor, save);
+        const matchedRole = findBestNameMatch(roleNameRaw, save.layout.getModulesWhere(m => true).map(m => ({ name: m.getAttribute('role') || '' })));
+        const newRole = ['NONE', 'PATIENT', 'OCCUPANT'].includes(roleNameRaw.toUpperCase()) ? '' : matchedRole?.name || '';
+        if (currentRole !== newRole) {
+            outcomes.push({ type: 'roleChange', actorId: matchedActor.id, role: newRole });
+        }
+    }
+
+    for (const block of extractElements(entryBlock, 'NewModule')) {
+        const moduleName = extractElement(block, 'Name');
+        const roleName = extractElement(block, 'Role');
+        const description = extractElement(block, 'Description');
+        if (!moduleName || !roleName || !description) continue;
+        console.log(`Parsing new module definition: Module Name: ${moduleName}, Role Name: ${roleName}, Description: ${description}`);
+        const similarModule = findBestNameMatch(moduleName, Object.values(MODULE_TEMPLATES).map(m => ({ name: m.name })));
+        // Currently, allow for duplicate roles. Only block non-roles.
+        const similarRole = findBestNameMatch(roleName, [{ name: 'NONE' }, { name: 'NOT APPLICABLE' }, { name: 'N/A' }]);
+        if (!similarModule && !similarRole) {
+            outcomes.push({
+                type: 'newModule',
+                module: { id: generateUuid(), moduleName, roleName, description }
+            });
+        } else {
+            console.log(`Something too similar: ${similarModule ? `Module: ${similarModule.name}` : ''} ${similarRole ? `Role: ${similarRole.name}` : ''}`);
+        }
+    }
+
+    for (const block of extractElements(entryBlock, 'NewAppearance')) {
+        const matchedActor = findBestNameMatch(extractElement(block, 'Actor'), allActors);
+        const appearanceName = extractElement(block, 'Name');
+        const appearanceDescription = extractElement(block, 'Description');
+        if (!matchedActor || !appearanceName || !appearanceDescription) continue;
+        const similarOutfit = findBestNameMatch(appearanceName, matchedActor.outfits.map(outfit => ({ name: outfit.name })));
+        if (!similarOutfit) {
+            outcomes.push({
+                type: 'newOutfit',
+                actorId: matchedActor.id,
+                outfit: { id: generateUuid(), actorId: matchedActor.id, outfitName: appearanceName, description: appearanceDescription }
+            });
+        }
+    }
+
+    for (const block of extractElements(entryBlock, 'NewCharacter')) {
+        const characterName = extractElement(block, 'Name');
+        const locationName = extractElement(block, 'Location');
+        const factionInput = extractElement(block, 'Faction');
+        const personality = extractElement(block, 'Description');
+        if (!characterName || !personality) continue;
+        console.log(`Parsing new character definition: Character Name: ${characterName}, Location Name: ${locationName}, Personality: ${personality}`);
+
+        // Reject obvious duplicates by name against the current cast.
+        const similarActor = findBestNameMatch(characterName, [...allActors, { name: save.player.name, id: 'player' }]);
+        if (similarActor) {
+            console.log(`Too similar character name found for new character element: ${similarActor.name}`);
+            continue;
+        }
+
+        let locationId = '';
+        const modules = stage.getLayout().getModulesWhere(m => !!m.getAttribute('name'));
+        const modulesWithAliases = modules.flatMap(module => [
+            { name: module.getAttribute('name') || '', module },
+            { name: module.type || '', module },
+            { name: `${module.getAttribute('name') || ''} ${module.type}`.trim(), module }
+        ]).filter(candidate => candidate.name.trim().length > 0);
+        const matchedModule = findBestNameMatch(locationName, modulesWithAliases);
+        if (matchedModule) {
+            locationId = matchedModule.module.id;
+        } else if (['HERE', 'THIS MODULE', 'CURRENT MODULE', 'THIS LOCATION'].includes(locationName.toUpperCase())) {
+            locationId = getCurrentSceneModuleId(skit, -1) || skit.moduleId || '';
+        } else {
+            // Faction IDs are valid location IDs.
+            locationId = findBestNameMatch(locationName, allFactions)?.id || '';
+        }
+        if (!locationId) {
+            console.log(`No location match for new character element: ${locationName}`);
+            continue;
+        }
+
+        let factionId = '';
+        if (!['PARC', 'NONE', 'NA', 'N/A', ''].includes(factionInput.toUpperCase())) {
+            const matchedFaction = save.factions[factionInput] || findBestNameMatch(factionInput, allFactions);
+            factionId = matchedFaction?.id || '';
+            // If a faction is provided, it must resolve to a valid faction.
+            if (!factionId) {
+                console.log(`Failed to resolve faction for new character element: ${factionInput}`);
+                continue;
+            }
+        }
+
+        outcomes.push({
+            type: 'newActor',
+            actor: { name: characterName, personality, locationId, factionId }
+        });
     }
 
     return outcomes;
 }
 
-async function generateImpliedOutcomesForCurrentEnd(skit: SkitData, newEntries: ScriptEntry[], stage: Stage): Promise<Outcome[]> {
-    const analysisSkit: SkitData = {
-        ...skit,
-        script: [...skit.script, ...newEntries]
+function parseRawTagSet(entryBlock: string, stage: Stage, skit: SkitData): RawTagSet {
+    const pairs = (tagName: string, firstChild: string, secondChild: string) =>
+        extractElements(entryBlock, tagName)
+            .map(inner => ({ first: extractElement(inner, firstChild), second: extractElement(inner, secondChild) }))
+            .filter(pair => pair.first && pair.second);
+    return {
+        expressions: pairs('Expression', 'Actor', 'Mood').map(pair => ({ actor: pair.first, mood: pair.second })),
+        appearances: pairs('Appearance', 'Actor', 'Outfit').map(pair => ({ actor: pair.first, outfit: pair.second })),
+        movements: pairs('Movement', 'Actor', 'Destination').map(pair => ({ actor: pair.first, destination: pair.second })),
+        outcomes: parseOutcomeElements(entryBlock, stage, skit)
     };
+}
 
-    let retries = 3
+/** Parse complete <Entry> blocks from an LLM response. Incomplete (truncated) entries are dropped. */
+function parseEntriesXml(text: string, stage: Stage, skit: SkitData): RawEntry[] {
+    return extractElements(text, 'Entry').map(block => {
+        const indexText = extractElement(block, 'Index');
+        const index = indexText ? parseInt(indexText, 10) : NaN;
+        const speakerRaw = extractElement(block, 'Speaker');
+        return {
+            ...parseRawTagSet(block, stage, skit),
+            index: Number.isNaN(index) ? undefined : index,
+            speaker: !speakerRaw || /^narrator$/i.test(speakerRaw) ? 'NARRATOR' : speakerRaw,
+            message: normalizeContent(extractElements(block, 'Content')[0] || '')
+        };
+    });
+}
 
-    while (retries > 0) {
-        try {
-            const impliedOutcomePrompt = buildSkitPrompt(analysisSkit, stage, 0,
-                buildPromptSegment('Scene Script for Analysis', buildScriptLog(analysisSkit, [], stage)) +
-                buildPromptSegment('Outcome Tag Rules',
-                    buildOutcomeTagRules('Some Character')) +
-                buildPromptSegment('Instruction',
-                    `Analyze the scene depicted in the above script. ` +
-                    `The System will apply the Outcome Tag Rules to output outcome tags that represent the direct or implied consequences of this scene if it were to end at this moment. ` +
-                    `Bear in mind existing outcome tags within the skit, avoiding redundancy or overkill. ` +
-                    `Tacitly consider the implications of these interactions, and infer outcomes involving character movements/departures/arrivals (particularly for missions or other faction arrangements), ` +
-                    `impending trade or exchanges (affecting the station's stats or resources), new modules being discussed or designed, new looks or appearances for existing characters, ` +
-                    `or other developments that may be reasonably suggested by the scene's context but not captured by current tags in the script above. ` +
-                    `After all relevant tags have been output by System, include an [END] tag before including any explanations for the chosen tags. ` +
-                    `If no outcomes seem relevant, output [NO OUTCOMES].`)
-                );
+function mergeByActor<T extends { actor: string }>(base: T[], revised: T[]): T[] {
+    const merged = [...base];
+    for (const item of revised) {
+        const existing = findBestNameMatch(item.actor, merged.map(existingItem => ({ name: existingItem.actor, item: existingItem })));
+        const existingIndex = existing ? merged.indexOf(existing.item) : -1;
+        if (existingIndex >= 0) {
+            merged[existingIndex] = item;
+        } else {
+            merged.push(item);
+        }
+    }
+    return merged;
+}
 
-            const impliedResponse = await stage.makeText({
-                prompt: impliedOutcomePrompt,
-                min_tokens: 1,
-                max_tokens: 500,
-                include_history: true,
-                stop: ['[END]', 'OUTCOMES]'] // Just OUTCOMES] will allow some content, so the null check doesn't retry.
-            });
+function outcomeKey(outcome: Outcome): string {
+    switch (outcome.type) {
+        case 'actorStat': return `actorStat:${outcome.actorId || ''}:${String(outcome.stat || '')}`;
+        case 'stationStat': return `stationStat:${String(outcome.stat || '')}`;
+        case 'factionReputation': return `factionReputation:${outcome.factionId || ''}`;
+        case 'factionChange': return `factionChange:${outcome.actorId || ''}`;
+        case 'roleChange': return `roleChange:${outcome.actorId || ''}`;
+        case 'movement': return `movement:${outcome.actorId || ''}`;
+        case 'newModule': return `newModule:${(outcome.module?.moduleName || '').trim().toLowerCase()}`;
+        case 'newOutfit': return `newOutfit:${outcome.outfit?.actorId || outcome.actorId || ''}:${(outcome.outfit?.outfitName || '').trim().toLowerCase()}`;
+        case 'newActor': return `newActor:${(outcome.actor?.name || '').trim().toLowerCase()}`;
+        default: return `${outcome.type}:${JSON.stringify(outcome)}`;
+    }
+}
 
-            if (!impliedResponse) {
-                retries--;
-                console.log('No implied outcomes for skit.');
+/**
+ * Merge revised tags into an entry. Tags are additive, except that a revised tag eclipses an existing tag
+ * targeting the same actor (expressions, appearances, movements) or the same outcome key.
+ */
+function mergeRevisedTags(original: RawEntry, revision: RawTagSet | undefined): RawEntry {
+    if (!revision) return original;
+    const outcomes = [...original.outcomes];
+    for (const outcome of revision.outcomes) {
+        const key = outcomeKey(outcome);
+        const existingIndex = outcomes.findIndex(existing => outcomeKey(existing) === key);
+        if (existingIndex >= 0) {
+            outcomes[existingIndex] = outcome;
+        } else {
+            outcomes.push(outcome);
+        }
+    }
+    return {
+        ...original,
+        expressions: mergeByActor(original.expressions, revision.expressions),
+        appearances: mergeByActor(original.appearances, revision.appearances),
+        movements: mergeByActor(original.movements, revision.movements),
+        outcomes
+    };
+}
+
+/** Drop entries with no content, carrying their tags into the following entry (or the preceding one, for a trailing empty entry). */
+function dropEmptyRawEntries(rawEntries: RawEntry[]): RawEntry[] {
+    const result: RawEntry[] = [];
+    let carried: RawTagSet | null = null;
+    for (const raw of rawEntries) {
+        const combined: RawEntry = carried ? mergeRevisedTags({ ...raw, ...carried }, tagSetOf(raw)) : raw;
+        if (!combined.message.trim()) {
+            carried = tagSetOf(combined);
+            continue;
+        }
+        result.push(combined);
+        carried = null;
+    }
+    if (carried && result.length > 0) {
+        result[result.length - 1] = mergeRevisedTags(result[result.length - 1], carried);
+    }
+    return result;
+}
+
+function resolveEmotion(moodRaw: string): Emotion | undefined {
+    const emotionName = moodRaw.trim().toLowerCase();
+    if (emotionName in Emotion) {
+        return emotionName as Emotion;
+    }
+    const closestEmotion = findBestNameMatch(emotionName, Object.keys(EMOTION_MAPPING).map(e => ({ name: e })));
+    if (closestEmotion) {
+        console.log(`Emotion "${emotionName}" mapped to emotion "${EMOTION_MAPPING[closestEmotion.name]}".`);
+        return EMOTION_MAPPING[closestEmotion.name];
+    }
+    console.warn(`Unrecognized emotion "${emotionName}" and no close match found; skipping.`);
+    return undefined;
+}
+
+/**
+ * Resolve raw (name-based) entries into ScriptEntries, walking the scene state sequentially so that
+ * no-op changes (e.g. an actor already at the destination or already wearing the outfit) are dropped.
+ */
+function resolveRawEntries(rawEntries: RawEntry[], skit: SkitData, stage: Stage): ScriptEntry[] {
+    const allActors: Actor[] = Object.values(stage.getSave().actors);
+    let sceneModuleId = getCurrentSceneModuleId(skit, -1);
+    const locations = getCurrentActorLocations(skit, -1);
+    const outfits = getCurrentActorOutfits(skit, stage, -1);
+    const emotions = getCurrentActorEmotions(skit, -1);
+
+    return rawEntries.map(raw => {
+        const entry: ScriptEntry = { speaker: raw.speaker, message: raw.message, speechUrl: '' };
+        if (raw.speakerId) {
+            entry.speakerId = raw.speakerId;
+        }
+        const movements: {[actorId: string]: string} = {};
+        const outfitChanges: {[actorId: string]: string} = {};
+        const actorEmotions: {[actorName: string]: Emotion} = {};
+
+        for (const movement of raw.movements) {
+            if (/^scene$/i.test(movement.actor.trim())) {
+                const destinationId = resolveModuleByName(movement.destination, stage);
+                if (!destinationId) {
+                    console.warn(`Could not find module matching scene move destination: ${movement.destination}`);
+                    continue;
+                }
+                if (destinationId !== sceneModuleId) {
+                    // Move every actor currently present in the active scene module.
+                    Object.entries(locations).forEach(([actorId, locationId]) => {
+                        if (locationId === sceneModuleId) {
+                            movements[actorId] = destinationId;
+                            locations[actorId] = destinationId;
+                        }
+                    });
+                    sceneModuleId = destinationId;
+                    entry.moveToModuleId = destinationId;
+                    console.log(`Scene movement detected: scene moves to ${movement.destination} (${destinationId})`);
+                }
                 continue;
             }
-            const outcomes = parseOutcomeTagsFromText(impliedResponse, stage, analysisSkit);
-            console.log('Parsed outcomes:', outcomes);
-            return outcomes;
-        } catch(error) {
-            console.error('Error generating implied outcomes:', error);
+
+            const matchedActor = findBestNameMatch(movement.actor, allActors);
+            if (!matchedActor) {
+                console.warn(`Could not find actor matching movement: ${movement.actor}`);
+                continue;
+            }
+            const destinationId = resolveMovementDestination(matchedActor, movement.destination, stage, skit, sceneModuleId);
+            if (destinationId && destinationId !== locations[matchedActor.id]) {
+                movements[matchedActor.id] = destinationId;
+                locations[matchedActor.id] = destinationId;
+            }
+        }
+
+        for (const appearance of raw.appearances) {
+            const matchedActor = findBestNameMatch(appearance.actor, allActors);
+            if (!matchedActor) {
+                console.warn(`Could not find actor matching appearance: ${appearance.actor}`);
+                continue;
+            }
+            const matchedOutfit = findBestNameMatch(appearance.outfit, matchedActor.outfits.map(outfit => ({ name: outfit.name, outfit })));
+            if (!matchedOutfit) {
+                console.warn(`Could not find outfit matching "${appearance.outfit}" for ${matchedActor.name}; discarding.`);
+                continue;
+            }
+            if (matchedOutfit.outfit.id !== outfits[matchedActor.id]) {
+                outfitChanges[matchedActor.id] = matchedOutfit.outfit.id;
+                outfits[matchedActor.id] = matchedOutfit.outfit.id;
+            }
+        }
+
+        for (const expression of raw.expressions) {
+            const matchedActor = findBestNameMatch(expression.actor, allActors);
+            if (!matchedActor) continue;
+            const emotion = resolveEmotion(expression.mood);
+            if (!emotion || emotion === emotions[matchedActor.name]) continue;
+            actorEmotions[matchedActor.name] = emotion;
+            emotions[matchedActor.name] = emotion;
+        }
+
+        if (Object.keys(actorEmotions).length > 0) entry.actorEmotions = actorEmotions;
+        if (Object.keys(movements).length > 0) entry.movements = movements;
+        if (Object.keys(outfitChanges).length > 0) entry.outfitChanges = outfitChanges;
+        if (raw.outcomes.length > 0) entry.outcomes = [...raw.outcomes];
+        return entry;
+    });
+}
+
+/**
+ * Ask the LLM to review freshly generated entries and supply any cue or outcome elements that were missed or
+ * misattributed. Returns a per-entry (by position) set of revised tags, or undefined where no revision was given.
+ */
+async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], stage: Stage): Promise<(RawTagSet | undefined)[]> {
+    const revisions: (RawTagSet | undefined)[] = new Array(newEntries.length).fill(undefined);
+    if (newEntries.length === 0) return revisions;
+
+    // Analyze with the new entries applied, so present/absent characters reflect the scene's latest state.
+    const analysisSkit: SkitData = { ...skit, script: [...skit.script, ...newEntries] };
+
+    let retries = 2;
+    while (retries > 0) {
+        try {
+            const revisionPrompt = buildSkitPrompt(analysisSkit, stage, 0,
+                buildPromptSegment('Scene Script So Far', buildScriptLog(skit, [], stage)) +
+                buildPromptSegment('New Entries Under Review', formatScriptEntriesXml(newEntries, stage, true)) +
+                buildPromptSegment('Scene Cue Elements', buildCueElementRules()) +
+                buildPromptSegment('Outcome Elements', buildOutcomeTagRules('Some Character')) +
+                buildPromptSegment('Instruction',
+                    `Review each of the New Entries Under Review against the Scene Cue Elements and Outcome Elements rules. ` +
+                    `Each entry's Content and Speaker are final; the System will only supply cue and outcome elements that are missing, incomplete, or incorrect for each entry: ` +
+                    `expressions that visibly shift, appearance changes, character or scene movements (including arrivals of Absent Characters and departures for factions or other modules), ` +
+                    `and outcomes directly or clearly implied by that entry's content. ` +
+                    `Elements already present on an entry do not need to be repeated unless they should be corrected; a revised element for the same character or stat replaces the original. ` +
+                    `Output an <Entries> root containing one <Entry> per entry needing additions or corrections, each with an <Index> element matching the entry under review followed by its elements. ` +
+                    `Do not include Content or Speaker elements. Entries that need no changes may be omitted. If nothing needs to change, output an empty <Entries></Entries>.`) +
+                buildPromptSegment('Example Response',
+                    `<Entries>\n` +
+                    `  <Entry>\n` +
+                    `    <Index>2</Index>\n` +
+                    `    <Expression><Actor>Some Character</Actor><Mood>wonder</Mood></Expression>\n` +
+                    `    <Movement><Actor>Another Character</Actor><Destination>Here</Destination></Movement>\n` +
+                    `  </Entry>\n` +
+                    `  <Entry>\n` +
+                    `    <Index>4</Index>\n` +
+                    `    <StationStatChange><Stat>Morale</Stat><Amount>+1</Amount></StationStatChange>\n` +
+                    `  </Entry>\n` +
+                    `</Entries>`)
+            );
+
+            const response = await stage.makeText({
+                prompt: revisionPrompt,
+                min_tokens: 1,
+                max_tokens: 800,
+                include_history: true,
+                stop: ['</Entries>']
+            });
+
+            if (!response) {
+                retries--;
+                console.log('No tag revisions returned for new entries.');
+                continue;
+            }
+
+            parseEntriesXml(response, stage, analysisSkit).forEach((revised, position) => {
+                const index = (revised.index !== undefined ? revised.index : position + 1) - 1;
+                if (index < 0 || index >= newEntries.length) return;
+                const current = revisions[index];
+                revisions[index] = current ? tagSetOf(mergeRevisedTags({ ...revised, ...current }, tagSetOf(revised))) : tagSetOf(revised);
+            });
+            console.log('Parsed tag revisions:', revisions);
+            return revisions;
+        } catch (error) {
+            console.error('Error generating tag revisions:', error);
             retries--;
         }
     }
 
-    return [];
+    return revisions;
+}
+
+async function generateEntrySpeech(entry: ScriptEntry, stage: Stage): Promise<void> {
+    const actor = findBestNameMatch(entry.speaker, Object.values(stage.getSave().actors));
+    // Only TTS if the speaker matches an actor and the message includes dialogue in quotes.
+    if (!actor || !entry.message.includes('"') || stage.getSave().disableTextToSpeech) {
+        entry.speechUrl = '';
+        return;
+    }
+    let transcript = entry.message.split('"').filter((_, i) => i % 2 === 1).join('.........').trim();
+    // Strip asterisks or other markdown-like emphasis characters
+    transcript = transcript.replace(/[\*_~`]+/g, '');
+    // Strip tagged content like [shout], [whisper], etc.
+    transcript = transcript.replace(/\[[^\]]*\]/g, '').trim();
+    try {
+        const ttsResponse = await stage.generator.speak({
+            transcript: transcript,
+            voice_id: actor.voiceId ?? undefined
+        });
+        entry.speechUrl = ttsResponse?.url || '';
+    } catch (err) {
+        console.error('Error generating TTS:', err);
+        entry.speechUrl = '';
+    }
 }
 
 export async function generateSkitSummary(skit: SkitData, stage: Stage): Promise<string> {
@@ -1169,6 +1384,40 @@ export async function generateSkitSummary(skit: SkitData, stage: Stage): Promise
     return '';
 }
 
+function buildDemonstrativeScript(stage: Stage): string {
+    const save = stage.getSave();
+    const entry = (content: string, speaker: string, ...elements: string[]): string =>
+        `  <Entry>\n` +
+        `    <Content>${content}</Content>\n` +
+        `    <Speaker>${speaker}</Speaker>\n` +
+        elements.map(element => `    ${element}\n`).join('') +
+        `  </Entry>\n`;
+
+    return `<Entries>\n` +
+        entry(`Some Character does some actions in prose; for example, they may be waving to you, the player. They say, "My dialogue is in quotation marks."`, 'Some Character') +
+        entry(`They add, "A character can have two consecutive entries, if they have more to say or do, and it makes sense to break up a lot of activity."`, 'Some Character',
+            `<Expression><Actor>Some Character</Actor><Mood>pride</Mood></Expression>`) +
+        entry(`Another Character strides in, grinning. "Changing speakers requires a new entry. Some Character changed their expression in this entry to react to my presence, but only I can speak here."`, 'Another Character',
+            `<Movement><Actor>Another Character</Actor><Destination>Here</Destination></Movement>`,
+            `<Expression><Actor>Another Character</Actor><Mood>joy</Mood></Expression>`,
+            `<Expression><Actor>Some Character</Actor><Mood>wonder</Mood></Expression>`) +
+        entry(`They nod in agreement, "If there's any dialogue at all, the entry must be attributed to the character speaking."`, 'Some Character') +
+        entry(`Descriptive content or other scene events occurring around you, the player, can be attributed to the Narrator. Dialogue cannot be included in Narrator entries.`, 'Narrator',
+            `<Expression><Actor>Some Character</Actor><Mood>approval</Mood></Expression>`) +
+        (save.disableImpersonation ? '' :
+            entry(`"Hey, Some Character," I greet them warmly. I'm the player, and my entries use first-person narrative voice, while all other skit entries use second-person to refer to me.`, save.player.name)) +
+        entry(`Some Character ducks out with a smile. You hear their boots fade away down the corridor beyond.`, 'Narrator',
+            `<Movement><Actor>Some Character</Actor><Destination>Other Module Name</Destination></Movement>`) +
+        entry(`You and Another Character follow Some Character to the other module, where they have changed into more formal attire. "[shout]We'll miss you, Some Character![]" cries Another Character, utilizing a text style tag.`, 'Another Character',
+            `<Movement><Actor>Scene</Actor><Destination>Other Module Name</Destination></Movement>`,
+            `<Appearance><Actor>Some Character</Actor><Outfit>Formal Wear</Outfit></Appearance>`) +
+        entry(`Some Character waves good-bye as they step beyond the bulkhead, leaving the PARC to join Faction Name. You watch on-screen as their shuttle detaches from the station and disappears into the stars. ` +
+            `Your dataslate pings as Faction Name's payment hits your account.`, 'Some Character',
+            `<Movement><Actor>Some Character</Actor><Destination>Faction Name</Destination></Movement>`,
+            `<StationStatChange><Stat>Wealth</Stat><Amount>+1</Amount></StationStatChange>`) +
+        `</Entries>`;
+}
+
 export async function generateSkitScript(skit: SkitData, stage: Stage): Promise<ScriptEntry[]> {
 
     const generalAlternativePrompts = [
@@ -1178,420 +1427,109 @@ export async function generateSkitScript(skit: SkitData, stage: Stage): Promise<
         'Take care to avoid repetition of past events, instead focusing on advancing the scene with new developments and novel interactions.'
     ];
     const alternativePrompt = generalAlternativePrompts[Math.floor(Math.random() * generalAlternativePrompts.length)];
+    const save = stage.getSave();
+    const playerName = save.player.name;
 
-    // Retry logic if response is null or response.result is empty
+    // Retry logic if response is null or no entries could be parsed
     let retries = 3;
     while (retries > 0) {
         try {
             const fullPrompt = buildSkitPrompt(skit, stage, 5 + retries * 5, // Start with lots of history, reducing each iteration.
-                buildPromptSegment(`Demonstrative Script and Tag Formatting`, 
-                    `[SOME CHARACTER turn] Some Character does some actions in prose; for example, they may be waving to you, the player. They say, "My dialogue is in quotation marks."\n` +
-                    `[SOME CHARACTER turn][SOME CHARACTER expresses PRIDE] They add, "A character can have two consecutive entries, if they have more to say or do, and it makes sense to break up a lot of activity."\n` +
-                    `[ANOTHER CHARACTER turn][ANOTHER CHARACTER moves to HERE][ANOTHER CHARACTER expresses JOY][SOME CHARACTER expresses SURPRISE] ` +
-                        `Changing speakers requires a new [<NAME> turn] tag; this tag demarkates a new entry in the script. Another Character explains, "Some Character changed their expression in this entry to react to my presence, but only I can speak here."\n` +
-                    `[SOME CHARACTER turn] They nod in agreement, "If there's any dialogue at all, the entry must be attributed to the character speaking."\n` +
-                    `[NARRATOR turn][SOME CHARACTER expresses RELIEF] Descriptive content or other scene events occurring around you, the player, can be attributed to NARRATOR. Dialogue cannot be included in NARRATOR entries.\n` +
-                    (stage.getSave().disableImpersonation ? '' : `[${stage.getSave().player.name.toUpperCase()} turn] "Hey, Some Character," I greet them warmly. I'm the player, and my entries use first-person narrative voice, while all other skit entries use second-person to refer to me.\n`) +
-                    `[NARRATOR turn][SOME CHARACTER moves to OTHER MODULE NAME] Some Character ducks out with a smile. You hear their boots fade away down the corridor beyond.\n` +
-                    `[ANOTHER CHARACTER turn][SCENE moves to OTHER MODULE NAME][SOME CHARACTER wears FORMAL WEAR] You and Another Character follow Some Character to the other module, where they have changed into more formal attire. "[shout]We'll miss you, Some Character![]" cries Another Character, utilizing a text style tag.\n` +
-                    `[SOME CHARACTER turn][SOME CHARACTER moves to FACTION NAME] Some Character waves good-bye as they step beyond the bulkhead, leaving the PARC to join Faction Name. You watch on-screen as their shuttle detaches from the station and disappears into the stars.` +
-                    `Your dataslate pings as Faction Name's payment hits your account.[STATION: Wealth +1]\n`
-                 ) +
+                buildPromptSegment(`Demonstrative Script Formatting`, buildDemonstrativeScript(stage)) +
                 buildPromptSegment(`Ongoing Scene Log`, buildScriptLog(skit, [], stage)) +
                 buildPromptSegment(`Primary Instruction`, 
                 `${skit.script.length == 0 ? 'Produce the initial moments of a scene (perhaps joined in medias res)' : 'Extend or conclude the current scene script'} with three to five entries, ` +
-                `based upon the Premise and the specified Scene Prompt. Primarily involve the Present Characters, although Absent Characters may be moved to this location using appropriate tags, if warranted. ` +
+                `based upon the Premise and the specified Scene Prompt. Primarily involve the Present Characters, although Absent Characters may be moved to this location using Movement elements, if warranted. ` +
                 `The script should tacitly consider characters' stats, relationships, past events, and the station's stats—among other factors—to craft a compelling scene. ` +
-                `\n\nFollow the structure of the strict Example Script formatting above: ` +
-                `actions are depicted in prose and character dialogue in quotation marks. Characters present their own actions and dialogue, while other events within the scene are attributed to NARRATOR. ` +
-                `Although a loose script format is employed, the actual content should be professionally edited narrative prose. ` +
-                (stage.getSave().disableImpersonation ? 
-                    `New entries refer to the player, ${stage.getSave().player.name}, in second-person; all other characters are referred to in third-person, even in their own entries.` :
-                    `Entries from the player, ${stage.getSave().player.name}, are written in first-person, while other entries consistently refer to ${stage.getSave().player.name} in second-person; all other characters are referred to in third-person, even in their own entries.`)) +
-                buildPromptSegment(`Scene Cue Tags`, 
-                    `Embedded within this script, you may employ these special cue tags to trigger desired behaviors in the game engine. ` +
-                    `\n\n#Turn Tag:#\n` +
-                        `A character turn tag must be used to initiate a new script entry. Use NARRATOR for general narration entries, or the specific character who is speaking or performing actions in this entry. Consecutive turns are preferred over long turns.\n` +
-                        `[<characterName> turn]who is speaking or performing an action.` +
-                    `\n\n#Emotion Tag:#\n` +
-                        `Emotion tags should be used to indicate visible emotional shifts in a character's appearance using a single-word emotion name.\n` +
-                        `[<characterName> expresses <emotion>]` +
-                    `\n\n#Wears Tag:#\n` +
-                        `Wears tags should be used when a character changes outfit or appearance. ` +
-                        `When establishing a character at the beginning of a scene or when moving to this location with a movement tag, ` +
-                        `give special consideration to the inclusion of a 'wears' tag to explicitly call out an appropriate look. ` +
-                        `<appearanceName> must be found under the specified character—either their current appearance or one of their listed alternatives.\n` +
-                        `[<characterName> wears <appearanceName>]` +
-                    `\n\n#Movement Tag:#\n` +
-                        `A character movement tag must be used when an Absent Character enters the scene, a present character leaves or moves to a different module on the station, ` +
-                        `or when a character moves to another faction, abstractly representing any faction mission or time away. ` +
-                        `If "Scene" is used as the character name, it indicates that the scene itself is moving to a different location, and all present characters are moving with it.\n` +
-                        `[<characterName|"Scene"> moves to <locationName|factionName|"Here"|"Another module">]` +
-                    `\n\n#Text Style Tags:#\n` +
-                        `Special style keywords can be included in a tag to indicate that the surrounded text should be styled in a particular way, such as shouting or whispering.\n` +
-                        `The game engine will style recognized tags appropriately. An empty tag can be used to reset the text style to default. All known styles:\n` +
-                        `arcane - Adorned with mystical symbols and a shimmering effect, ideal for magical or mysterious dialogue.\n` +
-                        `burn - Smoldering, flickering effect, conveying heat or destruction.\n` +
-                        `flutter - A light, airy effect with gentle movement, perfect for whimsical or romantic moments.\n` +
-                        `glitch - Digital distortion and static effects, ideal for technological malfunctions or cyberpunk text.\n` +
-                        `hologram - A glowing scanline effect for AI or digital communications.\n` +
-                        `quake - Shaking text, indicating fear, danger, shock, or instability.\n` +
-                        `shine - A radiant glow and sparkling effect, perfect for moments of awe, beauty, or revelation.\n` +
-                        `shout - A bold, larger font and a bright color, conveying loudness or intensity.\n` +
-                        `sigh - A soft, fading effect, ideal for sighs, tiredness, or resignation.\n` +
-                        `spooky - Wavy, bouncy text, ideal for moments of suspense, eeriness, or simply awe.\n` +
-                        `tears - A watery effect and soft colors, evoking sadness or emotional vulnerability.\n` +
-                        `whisper - A smaller, italicized font with a muted color, suggesting secrecy or softness.\n` +
-                        `zalgo - Accented with archaic symbols and corrupted effects, often used for horror or demonic themes.\n` +
-                        `[styleName]Text to be styled[]` +
-                    `\n\n#End Tag:#\n` +
-                        `An end tag should be used if the new chunk of script hits a conclusory moment, where continuing makes little sense.\n` +
-                        `[END]` +
-                    `\n\n#Cue Notes:#\n` +
-                    `For all Character movement tags, LOCATION should be the name of an existing module type (e.g., 'comms', 'infirmary', 'lounge'), a character's quarters (e.g., 'Susan's quarters' or just 'quarters' for their own), or simply "Here" to move to the scene's location or "Another module" to leave this area. ` +
-                    `If a faction name is used for the LOCATION, it indicates that the character is departing from the PARC itself, typically to visit a faction or engage in a mission or job on that faction's behalf (use the faction name as the location, even when the job is not "at" the faction). ` +
-                    `The game engine relies upon movement tags to update character locations and visually display character presence in scenes, so it is essential to use these tags when Absent Characters enter the scene, Present Characters leave, or the scene itself relocates. ` +
-                    `These tags are not presented to users, so the narrative content of the script should also organically mention characters entering, exiting, or relocating. `
+                `\n\nFollow the strict XML structure of the Demonstrative Script Formatting above: ` +
+                `each entry's Content depicts actions in prose and character dialogue in quotation marks. Characters present their own actions and dialogue, while other events within the scene are attributed to the Narrator. ` +
+                `Although a structured script format is employed, the actual Content should be professionally edited narrative prose. ` +
+                (save.disableImpersonation ? 
+                    `New entries refer to the player, ${playerName}, in second-person; all other characters are referred to in third-person, even in their own entries.` :
+                    `Entries from the player, ${playerName}, are written in first-person, while other entries consistently refer to ${playerName} in second-person; all other characters are referred to in third-person, even in their own entries.`)) +
+                buildPromptSegment(`Scene Cue Elements`, buildCueElementRules()) +
+                buildPromptSegment(`Outcome Elements`, 
+                            `In addition to the cue elements above, you may include outcome elements within an entry to indicate important or relevant rewards or penalties, reflecting the narrative content; ` +
+                            `typically, these are included in the entry that triggers them. Weigh other outcome elements in the scene's script to avoid redundancy or overkill. ` +
+                            `For each entry, consider and output particularly suitable elements, avoiding redundant or unnecessary ones. ` + buildOutcomeTagRules('Some Character')
                 ) +
-                
-                buildPromptSegment(`Outcome Tags`, 
-                            `In addition to the cue tags above, you may embed outcome tags to indicate important or relevant rewards or penalties, reflecting the narrative content; ` +
-                            `typically, these are included at the tail end of the turn that triggers them. Weigh other outcome tags in the scene's script to avoid redundancy or overkill. ` +
-                            `For each entry, consider and output particularly suitable tags, avoiding redundant or unnecessary tags. ` + buildOutcomeTagRules('Some Character')
-                ) +
-
-
                 buildPromptSegment(`Current Instruction`, 
-                `The System will now craft and output multiple narrative entries/turns, developing this scene for a visual novel, utilizing tags per example and historic formatting and obeying the rules above. ` +
+                `The System will now craft and output multiple narrative entries, developing this scene for a visual novel, as a single <Entries> element containing <Entry> elements per the Demonstrative Script Formatting and historic formatting, obeying the rules above. ` +
                 `This is a skit in a video game, so avoid major developments or concrete details which would fundamentally alter or subvert the mechanics of the game. ` +
-                (skit.script.length == 0 ? 'As this is the initial, establishing moment of a new scene, evaluate the current appearance and alternative appearances of each character and use Appearance ("wears") tags to update the characters to the most appropriate outfit for the moment. ' : '') +
+                (skit.script.length == 0 ? 'As this is the initial, establishing moment of a new scene, evaluate the current appearance and alternative appearances of each character and use Appearance elements to update the characters to the most appropriate outfit for the moment. ' : '') +
                 `Generally, focus upon interpersonal dynamics, character growth, faction and patient relationships, and the Station's state, capabilities, and inhabitants. ` +
                 `Ensure that the nature and writing of the scene suit the current Narrative Tone suggested above. ` +
                 `\n\n${alternativePrompt}` +
-                ((stage.getSave().language || 'English').toLowerCase() !== 'english' ? `\n\nNote: The game is now being played in ${stage.getSave().language}. Regardless of historic language use, generate this skit content in ${stage.getSave().language} accordingly. Special emotion, appearance, and movement tags continue to use English (these are invisible to the user).` : '') +
+                ((save.language || 'English').toLowerCase() !== 'english' ? `\n\nNote: The game is now being played in ${save.language}. Regardless of historic language use, generate this skit's Content in ${save.language} accordingly. Element names and the values of expression, appearance, movement, and outcome elements continue to use English (these are invisible to the user).` : '') +
                 ``)
             );
 
             const response = await stage.makeText({
                 template: fullPrompt,
                 min_tokens: 10,
-                max_tokens: 800,
+                max_tokens: 1200,
                 include_history: true,
-                stop: ["[END]"]
+                stop: ['</Entries>']
             });
-            if (response && response.trim().length > 0) {
-                // First, detect and parse any tags that may be embedded in the response.
-                let text = response;
 
-                // Remove everything up to the first [NAME turn] tag, if it exists, to allow for some flexibility in model output while still ensuring we start parsing from the first turn.
-                const firstTurnIndex = text.search(/\[[^\]]+ turn\]/i);
-                if (firstTurnIndex >= 0) {
-                    text = text.slice(firstTurnIndex);
-                } else {
-                    console.warn('No turn tags found in response; unable to parse script entries. Response was:', response);
-                    continue;
-                }
-
-                // Parse response based on turn tags, e.g. "[NAME turn] content".
-                // Keep a backward-compatible fallback for legacy "NAME: content" lines.
-                const lines = text.split('\n');
-                const combinedEntries: { speaker: string; message: string }[] = [];
-                const combinedTagData: {emotions: {[key: string]: Emotion}, movements: {[actorId: string]: string}, outfitChanges: {[actorId: string]: string}, moveToModuleId?: string, outcomes: Outcome[], endScene: boolean}[] = [];
-                let currentSpeaker = 'NARRATOR';
-                let currentMessage = '';
-                let hasCurrentEntry = false;
-                let currentEmotionTags: {[key: string]: Emotion} = {};
-                let currentMovements: {[actorId: string]: string} = {};
-                let currentOutfitChanges: {[actorId: string]: string} = {};
-                let currentSceneMoveToModuleId: string | undefined;
-                let currentOutcomes: Outcome[] = [];
-
-                let parsedSceneModuleId = getCurrentSceneModuleId(skit, -1);
-                const parsedCurrentLocations = getCurrentActorLocations(skit, -1);
-                const parsedCurrentOutfits = getCurrentActorOutfits(skit, stage, -1);
-                const parsedCurrentEmotions = getCurrentActorEmotions(skit, -1);
-                for (const line of lines) {
-                    // Skip empty lines
-                    let trimmed = line.trim().replace(/[“”]/g, '"').replace(/[‘’]/g, '\'');
-
-                    console.log(`Process line: ${trimmed}`);
-
-                    // If a line doesn't end with ], ., !, ?, or ", then it's likely incomplete and we should drop it.
-                    if (!trimmed || ![']', '*', '_', ')', '.', '!', '?', '"', '\''].some(end => trimmed.endsWith(end))) continue;
-
-                    const newEmotionTags: {[key: string]: Emotion} = {};
-                    const newMovements: {[actorId: string]: string} = {};
-                    const newOutfitChanges: {[actorId: string]: string} = {};
-                    const newOutcomes: Outcome[] = [];
-                    let newSceneMoveToModuleId: string | undefined;
-
-                    // Prepare list of all actors (not just present)
-                    const allActors: Actor[] = Object.values(stage.getSave().actors);
-                    
-                    // Remove leading or trailing spaces inside tags []:
-                    trimmed = trimmed.replace(/\[\s*(.*?)\s*\]/g, '[$1]');
-
-                    // Process tags in the line
-                    for (const tag of trimmed.match(/\[[^\]]+\]/g) || []) {
-                        const raw = tag.slice(1, -1).trim();
-
-                        if (!raw) continue;
-
-                        console.log(`Processing tag: ${raw}`);
-                        
-                        const sceneMoveModuleId = processSceneMovementTag(raw, stage);
-                        if (sceneMoveModuleId) {
-                            // Move every actor currently present in the active scene module.
-                            Object.entries(parsedCurrentLocations).forEach(([actorId, locationId]) => {
-                                if (locationId === parsedSceneModuleId) {
-                                    newMovements[actorId] = sceneMoveModuleId;
-                                }
-                            });
-                            newSceneMoveToModuleId = sceneMoveModuleId;
-                            Object.keys(newMovements).forEach(actorId => {
-                                parsedCurrentLocations[actorId] = sceneMoveModuleId;
-                            });
-                            parsedSceneModuleId = sceneMoveModuleId;
-                            continue;
-                        }
-
-                        // Process movement tags using the shared function
-                        const movementResult = processMovementTag(raw, stage, skit, parsedSceneModuleId);
-                        if (movementResult && movementResult.destinationId !== parsedCurrentLocations[movementResult.actorId]) {
-                            newMovements[movementResult.actorId] = movementResult.destinationId;
-                            parsedCurrentLocations[movementResult.actorId] = movementResult.destinationId;
-                            continue;
-                        }
-
-                        const wearResult = processWearTag(raw, stage);
-                        if (wearResult && wearResult.outfitId !== parsedCurrentOutfits[wearResult.actorId]) {
-                            newOutfitChanges[wearResult.actorId] = wearResult.outfitId;
-                            parsedCurrentOutfits[wearResult.actorId] = wearResult.outfitId;
-                            console.log(`Processed wear tag for ${wearResult.actorId}: ${wearResult.outfitId}`);
-                            continue;
-                        }
-                        
-                        // Look for expresses tags:
-                        const emotionTagRegex = /([^[\]]+)\s+expresses\s+([^[\]]+)/gi;
-                        let emotionMatch = emotionTagRegex.exec(raw);
-                        if (emotionMatch) {
-                            const characterName = emotionMatch[1].trim();
-                            const emotionName = emotionMatch[2].trim().toLowerCase();
-                            // Find matching actor using findBestNameMatch
-                            const matched = findBestNameMatch(characterName, allActors);
-                            if (!matched) continue;
-
-                            // Try to map emotion using EMOTION_SYNONYMS if not a standard emotion
-                            let finalEmotion: Emotion | undefined;
-                            if (emotionName in Emotion) {
-                                finalEmotion = emotionName as Emotion;
-                                console.log(`Recognized standard emotion "${finalEmotion}" for ${matched.name}`);
-                            } else {
-                                const closestEmotion = findBestNameMatch(emotionName, Object.keys(EMOTION_MAPPING).map(e => ({ name: e })));
-                                if (closestEmotion) {
-                                    console.log(`Emotion "${emotionName}" for ${matched.name} mapped to emotion "${EMOTION_MAPPING[closestEmotion.name]}".`);
-                                    finalEmotion = EMOTION_MAPPING[closestEmotion.name];
-                                } else {
-                                    console.warn(`Unrecognized emotion "${emotionName}" for ${matched.name} and no close match found; skipping tag.`);
-                                }
-                            }
-                            
-                            if (!finalEmotion || finalEmotion === parsedCurrentEmotions[matched.name]) continue;
-                            newEmotionTags[matched.name] = finalEmotion;
-                            parsedCurrentEmotions[matched.name] = finalEmotion;
-                        }
-
-
-
-                        // Outcome tags:
-                        const maybeOutcomes = parseOutcomeTag(tag, stage, skit);
-                        if (maybeOutcomes) {
-                            newOutcomes.push(...maybeOutcomes);
-                            continue;
-                        }
-                    }
-
-                    const tagsInLine = trimmed.match(/\[[^\]]+\]/g) || [];
-                    const turnTagRegex = /^(.+?)\s+turn$/i;
-                    const turnTag = tagsInLine
-                        .map(tag => tag.slice(1, -1).trim())
-                        .find(raw => turnTagRegex.test(raw));
-                    const turnMatch = turnTag ? turnTagRegex.exec(turnTag) : null;
-
-                    // Strip parsed/non-style tags but preserve text style tags and reset tags.
-                    trimmed = stripNonStyleTags(trimmed).trim();
-
-                    const startsNewEntry = !!turnMatch;
-
-                    if (startsNewEntry) {
-                        if (hasCurrentEntry) {
-                            combinedEntries.push({ speaker: currentSpeaker, message: currentMessage.trim() });
-                            combinedTagData.push({
-                                emotions: currentEmotionTags,
-                                movements: currentMovements,
-                                outfitChanges: currentOutfitChanges,
-                                moveToModuleId: currentSceneMoveToModuleId,
-                                outcomes: currentOutcomes,
-                                endScene: false // Not currently used.
-                            });
-                        }
-
-                        currentSpeaker = turnMatch ? turnMatch[1].trim() : 'NARRATOR';
-                        currentMessage = turnMatch ? trimmed : '';
-                        hasCurrentEntry = true;
-                        currentEmotionTags = newEmotionTags;
-                        currentMovements = newMovements;
-                        currentOutfitChanges = newOutfitChanges;
-                        currentSceneMoveToModuleId = newSceneMoveToModuleId;
-                        currentOutcomes = newOutcomes;
-                    } else if (hasCurrentEntry) {
-                        // Continuation of previous entry
-                        if (trimmed) {
-                            currentMessage += (currentMessage ? '\n' : '') + trimmed;
-                        }
-                        currentEmotionTags = {...currentEmotionTags, ...newEmotionTags};
-                        currentMovements = {...currentMovements, ...newMovements};
-                        currentOutfitChanges = {...currentOutfitChanges, ...newOutfitChanges};
-                        currentSceneMoveToModuleId = newSceneMoveToModuleId || currentSceneMoveToModuleId;
-                        currentOutcomes = [...currentOutcomes, ...newOutcomes];
-                    } else if (trimmed) {
-                        // If content appears before any explicit turn tag, attribute it to NARRATOR.
-                        currentSpeaker = 'NARRATOR';
-                        currentMessage = trimmed;
-                        hasCurrentEntry = true;
-                        currentEmotionTags = newEmotionTags;
-                        currentMovements = newMovements;
-                        currentOutfitChanges = newOutfitChanges;
-                        currentSceneMoveToModuleId = newSceneMoveToModuleId;
-                        currentOutcomes = newOutcomes;
-                    }
-                }
-                if (hasCurrentEntry) {
-                    combinedEntries.push({ speaker: currentSpeaker, message: currentMessage.trim() });
-                    combinedTagData.push({
-                        emotions: currentEmotionTags,
-                        movements: currentMovements,
-                        outfitChanges: currentOutfitChanges,
-                        moveToModuleId: currentSceneMoveToModuleId,
-                        outcomes: currentOutcomes,
-                        endScene: false // Not currently used.
-                    });
-                }
-
-                // Convert parsed entries into ScriptEntry objects.
-                const scriptEntries: ScriptEntry[] = combinedEntries.map((parsedEntry, index) => {
-                    let speaker = parsedEntry.speaker || 'NARRATOR';
-                    let message = parsedEntry.message || '';
-                    
-                    // Keep single-word style tags and empty reset tags in final text.
-                    message = stripNonStyleTags(message).trim();
-                    
-                    const entry: ScriptEntry = { speaker, message, speechUrl: '' };
-                    const tagData = combinedTagData[index];
-                    
-                    if (tagData.emotions && Object.keys(tagData.emotions).length > 0) {
-                        entry.actorEmotions = tagData.emotions;
-                    }
-                    if (tagData.movements && Object.keys(tagData.movements).length > 0) {
-                        entry.movements = tagData.movements;
-                    }
-                    if (tagData.outfitChanges && Object.keys(tagData.outfitChanges).length > 0) {
-                        entry.outfitChanges = tagData.outfitChanges;
-                    }
-                    if (tagData.moveToModuleId) {
-                        entry.moveToModuleId = tagData.moveToModuleId;
-                    }
-                    if (tagData.outcomes && tagData.outcomes.length > 0) {
-                        entry.outcomes = tagData.outcomes;
-                    }
-                    if (tagData.endScene) {
-                        entry.endScene = true;
-                    }
-                    return entry;
-                });
-
-                // Drop empty entries from scriptEntries and adjust speaker to any matching actor's name:
-                for (const entry of scriptEntries) {
-                    if (!entry.message || entry.message.trim().length === 0) {
-                        const movements = entry.movements || {};
-                        const emotions = entry.actorEmotions || {};
-                        const outfitChanges = entry.outfitChanges || {};
-                        const nextEntry = scriptEntries[scriptEntries.indexOf(entry) + 1];
-                        if (nextEntry) {
-                            nextEntry.movements = {...(nextEntry.movements || {}), ...movements};
-                            nextEntry.actorEmotions = {...(nextEntry.actorEmotions || {}), ...emotions};
-                            nextEntry.outfitChanges = {...(nextEntry.outfitChanges || {}), ...outfitChanges};
-                            nextEntry.outcomes = [...(nextEntry.outcomes || []), ...(entry.outcomes || [])];
-                            nextEntry.endScene = !!(nextEntry.endScene || entry.endScene);
-                        }
-                        scriptEntries.splice(scriptEntries.indexOf(entry), 1);
-                        continue;
-                    }
-                    // Adjust speaker name to match actor name if possible
-                    const matched = findBestNameMatch(entry.speaker, [...Object.values(stage.getSave().actors), {name: stage.getSave().player.name, id: 'player'}]); // Include player as a possible match
-                    if (matched) {
-                        entry.speakerId = matched.id;
-                        entry.speaker = matched.name;
-                    }
-                }
-
-                if (stage.getSave().disableImpersonation) {
-                    // If impersonation is undesired, find any entry where the speaker matches the player's name and drop all messages beyond that point.
-                    const playerEntryIndex = scriptEntries.findIndex(entry => entry.speaker.toLowerCase() === stage.getSave().player.name.toLowerCase());
-                    if (playerEntryIndex !== -1) {
-                        console.log(`Player entry found at index ${playerEntryIndex}. Removing all subsequent entries to disable impersonation.`);
-                        scriptEntries.splice(playerEntryIndex);
-                    }
-                }
-
-                const normalizedScriptEntries = splitScriptEntriesByLineBreaks(scriptEntries);
-
-
-                // Run implied-outcome analysis in parallel with TTS generation.
-                const impliedOutcomesPromise = generateImpliedOutcomesForCurrentEnd(skit, normalizedScriptEntries, stage);
-
-                // TTS for each entry's dialogue
-                const ttsPromises = normalizedScriptEntries.map(async (entry) => {
-                    const actor = findBestNameMatch(entry.speaker, Object.values(stage.getSave().actors));
-                    // Only TTS if entry.speaker matches an actor from stage().getSave().actors and entry.message includes dialogue in quotes.
-                    if (!actor || !entry.message.includes('"') || stage.getSave().disableTextToSpeech) {
-                        entry.speechUrl = '';
-                        return;
-                    }
-                    let transcript = entry.message.split('"').filter((_, i) => i % 2 === 1).join('.........').trim();
-                    // Strip asterisks or other markdown-like emphasis characters
-                    transcript = transcript.replace(/[\*_~`]+/g, '');
-                    // Strip tagged content like [shout], [whisper], etc.
-                    transcript = transcript.replace(/\[[^\]]+\]/g, '').trim();
-                    try {
-                        const ttsResponse = await stage.generator.speak({
-                            transcript: transcript,
-                            voice_id: actor.voiceId ?? undefined
-                        });
-                        if (ttsResponse && ttsResponse.url) {
-                            entry.speechUrl = ttsResponse.url;
-                        } else {
-                            entry.speechUrl = '';
-                        }
-                    } catch (err) {
-                        console.error('Error generating TTS:', err);
-                        entry.speechUrl = '';
-                    }
-                });
-
-                // Wait for both TTS and implied outcomes.
-                const [, impliedOutcomes] = await Promise.all([
-                    Promise.all(ttsPromises),
-                    impliedOutcomesPromise
-                ]);
-
-                skit.outcomes = impliedOutcomes;
-                console.log(`Implied outcomes for current end of skit:`, skit.outcomes);
-
-                stage.pushMessage(text);
-
-                return normalizedScriptEntries;
+            if (!response || response.trim().length === 0) {
+                retries--;
+                continue;
             }
+
+            let rawEntries = parseEntriesXml(response, stage, skit);
+            if (rawEntries.length === 0) {
+                console.warn('No complete <Entry> elements found in response; unable to parse script entries. Response was:', response);
+                retries--;
+                continue;
+            }
+
+            rawEntries = dropEmptyRawEntries(rawEntries);
+
+            // Adjust speaker names to match actor (or player) names where possible.
+            const speakerCandidates = [...Object.values(save.actors), { name: playerName, id: 'player' }];
+            for (const raw of rawEntries) {
+                if (raw.speaker === 'NARRATOR') continue;
+                const matched = findBestNameMatch(raw.speaker, speakerCandidates);
+                if (matched) {
+                    raw.speakerId = matched.id;
+                    raw.speaker = matched.name;
+                }
+            }
+
+            if (save.disableImpersonation) {
+                // If impersonation is undesired, find any entry where the speaker matches the player and drop all messages from that point.
+                const playerEntryIndex = rawEntries.findIndex(raw => raw.speakerId === 'player' || raw.speaker.toLowerCase() === playerName.toLowerCase());
+                if (playerEntryIndex !== -1) {
+                    console.log(`Player entry found at index ${playerEntryIndex}. Removing all subsequent entries to disable impersonation.`);
+                    rawEntries.splice(playerEntryIndex);
+                }
+            }
+
+            rawEntries = splitRawEntriesByLineBreaks(rawEntries);
+            if (rawEntries.length === 0) {
+                console.warn('All parsed entries were discarded; retrying.');
+                retries--;
+                continue;
+            }
+
+            const initialEntries = resolveRawEntries(rawEntries, skit, stage);
+
+            // Run the tag revision pass in parallel with TTS generation; neither alters entry content.
+            const [, revisions] = await Promise.all([
+                Promise.all(initialEntries.map(entry => generateEntrySpeech(entry, stage))),
+                generateTagRevisions(skit, initialEntries, stage)
+            ]);
+
+            const finalEntries = resolveRawEntries(rawEntries.map((raw, index) => mergeRevisedTags(raw, revisions[index])), skit, stage);
+            finalEntries.forEach((entry, index) => {
+                entry.speechUrl = initialEntries[index]?.speechUrl || '';
+            });
+
+            skit.outcomes = [];
+            stage.pushMessage(/<\/Entries>/i.test(response) ? response.trim() : `${response.trim()}\n</Entries>`);
+
+            return finalEntries;
         } catch (error) {
             console.error('Error generating skit script:', error);
         }
