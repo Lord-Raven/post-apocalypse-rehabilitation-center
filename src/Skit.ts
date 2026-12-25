@@ -68,6 +68,11 @@ interface RawTagSet {
     outcomes: Outcome[];
 }
 
+interface RawEntryRevision extends RawTagSet {
+    index?: number;
+    message?: string;
+}
+
 interface RawEntry extends RawTagSet {
     index?: number;
     speaker: string;
@@ -1085,6 +1090,19 @@ function parseEntriesXml(text: string, stage: Stage, skit: SkitData): RawEntry[]
     });
 }
 
+function parseEntryRevisions(text: string, stage: Stage, skit: SkitData): RawEntryRevision[] {
+    return extractElements(text, 'Entry').map(block => {
+        const indexText = extractElement(block, 'Index');
+        const index = indexText ? parseInt(indexText, 10) : NaN;
+        const content = extractElements(block, 'Content')[0];
+        return {
+            ...parseRawTagSet(block, stage, skit),
+            index: Number.isNaN(index) ? undefined : index,
+            ...(content !== undefined ? { message: normalizeContent(content) } : {})
+        };
+    });
+}
+
 function mergeByActor<T extends { actor: string }>(base: T[], revised: T[]): T[] {
     const merged = [...base];
     for (const item of revised) {
@@ -1118,7 +1136,7 @@ function outcomeKey(outcome: Outcome): string {
  * Merge revised tags into an entry. Tags are additive, except that a revised tag eclipses an existing tag
  * targeting the same actor (expressions, appearances, movements) or the same outcome key.
  */
-function mergeRevisedTags(original: RawEntry, revision: RawTagSet | undefined): RawEntry {
+function mergeRevisedTags<T extends RawTagSet>(original: T, revision: RawTagSet | undefined): T {
     if (!revision) return original;
     const outcomes = [...original.outcomes];
     for (const outcome of revision.outcomes) {
@@ -1261,15 +1279,16 @@ function resolveRawEntries(rawEntries: RawEntry[], skit: SkitData, stage: Stage)
 }
 
 /**
- * Ask the LLM to review freshly generated entries and supply any cue or outcome elements that were missed or
- * misattributed. Returns a per-entry (by position) set of revised tags, or undefined where no revision was given.
+ * Ask the LLM to review freshly generated entries for narration voice and cue or outcome elements that were
+ * missed or misattributed. Returns per-entry revisions (by position), or undefined where no revision was given.
  */
-async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], stage: Stage): Promise<(RawTagSet | undefined)[]> {
-    const revisions: (RawTagSet | undefined)[] = new Array(newEntries.length).fill(undefined);
+async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], stage: Stage): Promise<(RawEntryRevision | undefined)[]> {
+    const revisions: (RawEntryRevision | undefined)[] = new Array(newEntries.length).fill(undefined);
     if (newEntries.length === 0) return revisions;
 
     // Analyze with the new entries applied, so present/absent characters reflect the scene's latest state.
     const analysisSkit: SkitData = { ...skit, script: [...skit.script, ...newEntries] };
+    const playerName = stage.getSave().player.name;
 
     let retries = 2;
     while (retries > 0) {
@@ -1280,18 +1299,26 @@ async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], s
                 buildPromptSegment('Scene Cue Elements', buildCueElementRules()) +
                 buildPromptSegment('Outcome Elements', buildOutcomeTagRules('Some Character')) +
                 buildPromptSegment('Instruction',
-                    `Review each of the New Entries Under Review against the Scene Cue Elements and Outcome Elements rules. ` +
-                    `Each entry's Content and Speaker are final; the System will only supply cue and outcome elements that are missing, incomplete, or incorrect for each entry: ` +
+                    `Review each of the New Entries Under Review against the Scene Cue Elements and Outcome Elements rules, and for narration voice. ` +
+                    `The user character is ${playerName}; use each entry's Speaker to determine whose perspective it represents. ` +
+                    `If ${playerName} is speaking and the narration is not first-person, rewrite the Content to use first-person narration (I, me, my) for the user character. ` +
+                    `If the Speaker is anyone else (any other character or Narrator) and the narration is first-person, rewrite the Content to use second-person narration (you, your) for the user character. ` +
+                    `Do not change the voice when it already follows these rules, and do not change third-person narration for other characters. ` +
+                    `Leave all dialogue untouched, exactly as written, including quotation marks and any text style tags, even when dialogue uses a different person from the narration. ` +
+                    `Only rewrite narration for these voice corrections; preserve the meaning, events, and all other details. ` +
+                    `The Speaker is final; do not include it in your response. Supply cue and outcome elements that are missing, incomplete, or incorrect for each entry: ` +
                     `expressions that visibly shift, appearance changes, character or scene movements (including arrivals of Absent Characters and departures for factions or other modules), ` +
                     `and outcomes directly or clearly implied by that entry's content. ` +
                     `Elements already present on an entry do not need to be repeated unless they should be corrected; a revised element for the same character or stat replaces the original. ` +
                     `Output an <Entries> root containing one <Entry> per entry needing additions or corrections, each with an <Index> element matching the entry under review followed by its elements. ` +
-                    `Do not include Content or Speaker elements. Entries that need no changes may be omitted. If nothing needs to change, output an empty <Entries></Entries>.`) +
+                    `If voice correction is needed, include a <Content> element with the complete revised entry content, including unchanged dialogue; otherwise omit Content. ` +
+                    `An entry may include Content, cue or outcome elements, or both. Entries that need no changes may be omitted. If nothing needs to change, output an empty <Entries></Entries>.`) +
                 buildPromptSegment('Example Response',
                     `<Entries>\n` +
                     `  <Entry>\n` +
                     `    <Index>2</Index>\n` +
                     `    <Reasoning>Brief reasoning about why these elements are needed or corrected.</Reasoning>\n` +
+                    `    <Content>I turn toward Some Character. "You should stay here," I say.</Content>\n` +
                     `    <Expression><Actor>Some Character</Actor><Mood>wonder</Mood></Expression>\n` +
                     `    <Movement><Actor>Another Character</Actor><Destination>Here</Destination></Movement>\n` +
                     `  </Entry>\n` +
@@ -1317,11 +1344,14 @@ async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], s
                 continue;
             }
 
-            parseEntriesXml(response, stage, analysisSkit).forEach((revised, position) => {
+            parseEntryRevisions(response, stage, analysisSkit).forEach((revised, position) => {
                 const index = (revised.index !== undefined ? revised.index : position + 1) - 1;
                 if (index < 0 || index >= newEntries.length) return;
                 const current = revisions[index];
-                revisions[index] = current ? tagSetOf(mergeRevisedTags({ ...revised, ...current }, tagSetOf(revised))) : tagSetOf(revised);
+                revisions[index] = current ? {
+                    ...mergeRevisedTags(current, revised),
+                    message: revised.message ?? current.message
+                } : revised;
             });
             console.log('Parsed tag revisions:', revisions);
             return revisions;
@@ -1517,19 +1547,27 @@ export async function generateSkitScript(skit: SkitData, stage: Stage): Promise<
 
             const initialEntries = resolveRawEntries(rawEntries, skit, stage);
 
-            // Run the tag revision pass in parallel with TTS generation; neither alters entry content.
+            // TTS uses the original content while the revision pass can return replacement content.
             const [, revisions] = await Promise.all([
                 Promise.all(initialEntries.map(entry => generateEntrySpeech(entry, stage))),
                 generateTagRevisions(skit, initialEntries, stage)
             ]);
 
-            const finalEntries = resolveRawEntries(rawEntries.map((raw, index) => mergeRevisedTags(raw, revisions[index])), skit, stage);
+            const finalEntries = resolveRawEntries(rawEntries.map((raw, index) => {
+                const revision = revisions[index];
+                return revision ? {
+                    ...mergeRevisedTags(raw, revision),
+                    message: revision.message ?? raw.message
+                } : raw;
+            }), skit, stage);
             finalEntries.forEach((entry, index) => {
                 entry.speechUrl = initialEntries[index]?.speechUrl || '';
             });
 
             skit.outcomes = [];
-            stage.pushMessage(/<\/Entries>/i.test(response) ? response.trim() : `${response.trim()}\n</Entries>`);
+            stage.pushMessage(revisions.some(revision => revision?.message !== undefined) ?
+                formatScriptEntriesXml(finalEntries, stage) :
+                (/<\/Entries>/i.test(response) ? response.trim() : `${response.trim()}\n</Entries>`));
 
             return finalEntries;
         } catch (error) {
