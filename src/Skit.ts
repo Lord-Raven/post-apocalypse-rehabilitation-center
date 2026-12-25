@@ -1062,6 +1062,32 @@ function parseOutcomeElements(entryBlock: string, stage: Stage, skit: SkitData):
     return outcomes;
 }
 
+function parseSkitOutcomes(text: string, stage: Stage, skit: SkitData): Outcome[] {
+    const outcomes = parseOutcomeElements(text, stage, skit);
+    const actors: Actor[] = Object.values(stage.getSave().actors);
+    const locations = getCurrentActorLocations(skit);
+
+    for (const block of extractElements(text, 'Movement')) {
+        const actorName = extractElement(block, 'Actor');
+        if (/^scene$/i.test(actorName)) continue;
+        const actor = findBestNameMatch(actorName, actors);
+        if (!actor) {
+            console.warn(`Discarding skit movement for unknown actor: ${actorName}`);
+            continue;
+        }
+        const destinationName = extractElement(block, 'Destination');
+        const destinationId = resolveMovementDestination(actor, destinationName, stage, skit);
+        if (!destinationId) continue;
+        if (destinationId === (locations[actor.id] || actor.locationId)) continue;
+
+        const factionId = stage.getSave().factions[destinationId] ? destinationId : undefined;
+        const moduleId = factionId ? undefined : destinationId;
+        outcomes.push({ type: 'movement', actorId: actor.id, ...(factionId ? { factionId } : { moduleId }) });
+    }
+
+    return outcomes;
+}
+
 function parseRawTagSet(entryBlock: string, stage: Stage, skit: SkitData): RawTagSet {
     const pairs = (tagName: string, firstChild: string, secondChild: string) =>
         extractElements(entryBlock, tagName)
@@ -1364,6 +1390,57 @@ async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], s
     return revisions;
 }
 
+async function generateSkitOutcomes(skit: SkitData, newEntries: ScriptEntry[], stage: Stage): Promise<Outcome[]> {
+    if (newEntries.length === 0) return [];
+
+    const analysisSkit: SkitData = { ...skit, script: [...skit.script, ...newEntries] };
+    const outcomePrompt = buildSkitPrompt(analysisSkit, stage, 0,
+        buildPromptSegment('Scene Script So Far', buildScriptLog(analysisSkit, [], stage)) +
+        buildPromptSegment('Outcome Elements', buildOutcomeTagRules('Some Character')) +
+        buildPromptSegment('Skit-Level Movement Outcomes',
+            `Use <Movement><Actor>characterName</Actor><Destination>locationName or factionName</Destination></Movement> when a character is likely to leave the PARC for a faction or return to the station as a result of the scene. ` +
+            `For a return to the station, use an existing module name or "PARC" if no particular module is indicated. ` +
+            `A faction destination represents a departure or assignment away from the station; use FactionChange as well only if the character is also joining or leaving that faction permanently. ` +
+            `Do not use Movement for the Scene itself or for routine movement between modules on the station; those belong in script entry cues.`) +
+        buildPromptSegment('Instruction',
+            `Analyze the entire Scene Script So Far, especially its latest action, and generate outcome tags for the skit as a whole if it ends at its current final entry. ` +
+            `Identify important consequences that the current action is likely to lead to, including clearly implied outcomes that are not explicitly stated but would naturally follow from the scene. ` +
+            `Focus on major developments: characters leaving or joining the station, permanent faction changes, significant role changes, new modules, new outfits, or new characters. ` +
+            `Other outcomes may be included when they represent a significant result of the whole skit, not merely an isolated beat. ` +
+            `Do not repeat outcomes already recorded on script entries or movements already shown by their cues, and do not invent unrelated events or speculative possibilities. ` +
+            `Do not include Content, Speaker, or cue elements; return only outcome elements in one <Outcomes> root. ` +
+            `If the skit ends here without any additional important or implied outcomes, return an empty <Outcomes></Outcomes>.`) +
+        buildPromptSegment('Example Response',
+            `<Outcomes><Movement><Actor>Some Character</Actor><Destination>Some Faction</Destination></Movement>` +
+            `<NewAppearance><Actor>Another Character</Actor><Name>Mission Armor</Name><Description>Reinforced tactical plating over a dark undersuit.</Description></NewAppearance></Outcomes>`));
+
+    for (let retries = 2; retries > 0; retries--) {
+        try {
+            const response = await stage.makeText({
+                prompt: outcomePrompt,
+                min_tokens: 1,
+                max_tokens: 1000,
+                include_history: true,
+                stop: ['</Outcomes>']
+            });
+            if (response) {
+                const root = /<Outcomes(?:\s[^>]*)?>([\s\S]*?)(?:<\/Outcomes\s*>|$)/i.exec(response);
+                const entryRoot = /<Entries(?:\s[^>]*)?>([\s\S]*?)(?:<\/Entries\s*>|$)/i.exec(response);
+                if (root || entryRoot || /<(?:StatChange|StationStatChange|FactionReputation|FactionChange|RoleChange|NewModule|NewAppearance|NewCharacter|Movement)(?:\s|>)/i.test(response)) {
+                    const outcomes = parseSkitOutcomes(root?.[1] ?? entryRoot?.[1] ?? response, stage, analysisSkit);
+                    console.log('Parsed skit outcomes:', outcomes);
+                    return outcomes;
+                }
+            }
+            console.warn('No skit outcomes returned.');
+        } catch (error) {
+            console.error('Error generating skit outcomes:', error);
+        }
+    }
+
+    return [];
+}
+
 async function generateEntrySpeech(entry: ScriptEntry, stage: Stage): Promise<void> {
     const actor = findBestNameMatch(entry.speaker, Object.values(stage.getSave().actors));
     // Only TTS if the speaker matches an actor and the message includes dialogue in quotes.
@@ -1547,10 +1624,11 @@ export async function generateSkitScript(skit: SkitData, stage: Stage): Promise<
 
             const initialEntries = resolveRawEntries(rawEntries, skit, stage);
 
-            // TTS uses the original content while the revision pass can return replacement content.
-            const [, revisions] = await Promise.all([
+            // TTS and outcome analysis use the original content while the revision pass can return replacement content.
+            const [, revisions, outcomes] = await Promise.all([
                 Promise.all(initialEntries.map(entry => generateEntrySpeech(entry, stage))),
-                generateTagRevisions(skit, initialEntries, stage)
+                generateTagRevisions(skit, initialEntries, stage),
+                generateSkitOutcomes(skit, initialEntries, stage)
             ]);
 
             const finalEntries = resolveRawEntries(rawEntries.map((raw, index) => {
@@ -1564,7 +1642,7 @@ export async function generateSkitScript(skit: SkitData, stage: Stage): Promise<
                 entry.speechUrl = initialEntries[index]?.speechUrl || '';
             });
 
-            skit.outcomes = [];
+            skit.outcomes = outcomes;
             stage.pushMessage(revisions.some(revision => revision?.message !== undefined) ?
                 formatScriptEntriesXml(finalEntries, stage) :
                 (/<\/Entries>/i.test(response) ? response.trim() : `${response.trim()}\n</Entries>`));
@@ -1600,20 +1678,16 @@ export function accumulateOutcomes(scriptEntries: ScriptEntry[], stage: Stage): 
     const appendNettingHistory = (
         history: { value: string; outcome: Outcome; order: number }[],
         value: string,
-        outcome: Outcome
+        outcome: Outcome,
+        initialValue: string
     ): { value: string; outcome: Outcome; order: number }[] => {
         const existingIndex = history.findIndex(entry => entry.value === value);
 
-        if (existingIndex === history.length - 1) {
-            return history;
+        if (value === initialValue) {
+            return [];
         }
 
-        if (existingIndex !== -1) {
-            if (existingIndex === 0) {
-                return [];
-            }
-            return history.slice(0, existingIndex + 1);
-        }
+        if (existingIndex !== -1) return history.slice(0, existingIndex + 1);
 
         return [...history, { value, outcome, order: nextOrder() }];
     };
@@ -1650,7 +1724,8 @@ export function accumulateOutcomes(scriptEntries: ScriptEntry[], stage: Stage): 
                 case 'factionChange': {
                     const actorKey = outcome.actorId || '';
                     const currentHistory = factionHistories.get(actorKey)?.entries || [];
-                    const updatedHistory = appendNettingHistory(currentHistory, outcome.factionId || '', outcome);
+                    const initialFaction = stage.getSave().actors[actorKey]?.factionId || '';
+                    const updatedHistory = appendNettingHistory(currentHistory, outcome.factionId || '', outcome, initialFaction);
                     if (updatedHistory.length === 0) {
                         factionHistories.delete(actorKey);
                     } else {

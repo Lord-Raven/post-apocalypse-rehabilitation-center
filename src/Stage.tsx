@@ -1319,12 +1319,13 @@ export class Stage extends StageBase<InitStateType, ChatStateType, MessageStateT
                     updateCharacterArc(this, save.currentSkit ?? {}, actor);
                 }
                 // Apply last location from skit movements:
-                const lastMovementEntry = [...(save.currentSkit?.script || [])].reverse().find(entry => entry.movements && Object.keys(entry.movements).some(moverId => moverId === actor.id));
-                if (lastMovementEntry && lastMovementEntry.movements) {
-                    const newLocationId = lastMovementEntry.movements[actor.id];
-                    if (newLocationId) {
-                        actor.locationId = newLocationId;
-                    }
+                const lastMovementEntry: ScriptEntry | undefined = [...(save.currentSkit?.script || [])].reverse().find(entry => entry.movements && Object.keys(entry.movements).some(moverId => moverId === actor.id));
+                const hasMovementOutcome = outcomes.some(outcome => outcome.type === 'movement' && outcome.actorId === actor.id);
+                const factionChange = outcomes.find(outcome => outcome.type === 'factionChange' && outcome.actorId === actor.id);
+                const newLocationId = lastMovementEntry?.movements?.[actor.id];
+                const conflictsWithFactionChange = factionChange && (factionChange.factionId || (newLocationId && save.factions[newLocationId]));
+                if (!hasMovementOutcome && !conflictsWithFactionChange && newLocationId) {
+                    actor.locationId = newLocationId;
                 }
 
                 const lastOutfitEntry = [...(save.currentSkit?.script || [])].reverse().find(entry => entry.outfitChanges && Object.keys(entry.outfitChanges).some(changerId => changerId === actor.id));
