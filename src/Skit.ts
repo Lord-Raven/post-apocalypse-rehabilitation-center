@@ -1291,11 +1291,13 @@ async function generateTagRevisions(skit: SkitData, newEntries: ScriptEntry[], s
                     `<Entries>\n` +
                     `  <Entry>\n` +
                     `    <Index>2</Index>\n` +
+                    `    <Reasoning>Brief reasoning about why these elements are needed or corrected.</Reasoning>\n` +
                     `    <Expression><Actor>Some Character</Actor><Mood>wonder</Mood></Expression>\n` +
                     `    <Movement><Actor>Another Character</Actor><Destination>Here</Destination></Movement>\n` +
                     `  </Entry>\n` +
                     `  <Entry>\n` +
                     `    <Index>4</Index>\n` +
+                    `    <Reasoning>Brief reasoning about why these elements are needed or corrected.</Reasoning>\n` +
                     `    <StationStatChange><Stat>Morale</Stat><Amount>+1</Amount></StationStatChange>\n` +
                     `  </Entry>\n` +
                     `</Entries>`)
